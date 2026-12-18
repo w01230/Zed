@@ -108,6 +108,11 @@ pub struct TitleBarSettingsContent {
     ///
     /// Default: always
     pub show: Option<TitleBarVisibility>,
+    /// Whether to keep the native macOS window control buttons (close, minimize,
+    /// maximize) visible when the title bar is hidden.
+    ///
+    /// Default: true
+    pub show_traffic_lights: Option<bool>,
     /// Whether to show git status indicators on the branch icon in the title bar.
     /// When enabled, the branch icon changes to reflect the current repository
     /// status (e.g. modified, added, deleted, or conflict).

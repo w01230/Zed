@@ -2,7 +2,8 @@ use settings::{Settings, SettingsStore};
 
 use gpui::{
     AnyWindowHandle, Context, Hsla, InteractiveElement, MouseButton, ParentElement, ScrollHandle,
-    Styled, SystemWindowTab, SystemWindowTabController, Window, WindowId, actions, canvas, div,
+    Styled, SystemWindowTab, SystemWindowTabController, WeakEntity, Window, WindowId, actions,
+    canvas, div,
 };
 
 use theme_settings::ThemeSettings;
@@ -11,9 +12,11 @@ use ui::{
     LabelSize, Tab, h_flex, prelude::*, right_click_menu,
 };
 use workspace::{
-    CloseWindow, ItemSettings, Workspace, WorkspaceSettings,
+    CloseWindow, ItemSettings, SidebarSide, Workspace, WorkspaceSettings,
     item::{ClosePosition, ShowCloseButton},
 };
+
+use crate::TitleBarSettings;
 
 actions!(
     window,
@@ -41,6 +44,8 @@ pub struct SystemWindowTabs {
     tab_bar_scroll_handle: ScrollHandle,
     measured_tab_width: Pixels,
     last_dragged_tab: Option<DraggedWindowTab>,
+    workspace: Option<WeakEntity<Workspace>>,
+    window_drag: ui::utils::WindowDragState,
 }
 
 impl SystemWindowTabs {
@@ -49,7 +54,14 @@ impl SystemWindowTabs {
             tab_bar_scroll_handle: ScrollHandle::new(),
             measured_tab_width: px(0.),
             last_dragged_tab: None,
+            workspace: None,
+            window_drag: Default::default(),
         }
+    }
+
+    pub fn with_workspace(mut self, workspace: WeakEntity<Workspace>) -> Self {
+        self.workspace = Some(workspace);
+        self
     }
 
     pub fn init(cx: &mut App) {
@@ -424,11 +436,40 @@ impl Render for SystemWindowTabs {
             return h_flex().into_any_element();
         }
 
+        let needs_traffic_light_padding = cfg!(target_os = "macos")
+            && self.workspace.is_some()
+            && !window.is_fullscreen()
+            && !window.is_simple_fullscreen()
+            && !TitleBarSettings::is_title_bar_visible(window, cx)
+            && TitleBarSettings::keep_macos_traffic_lights_when_hidden(cx)
+            && !self
+                .workspace
+                .as_ref()
+                .and_then(|ws| ws.upgrade())
+                .and_then(|ws| ws.read(cx).multi_workspace().and_then(|mw| mw.upgrade()))
+                .is_some_and(|mw| {
+                    let state = mw.read(cx).sidebar_render_state(cx);
+                    state.open && state.side == SidebarSide::Left
+                });
+
         h_flex()
             .debug_selector(|| "system-window-tabs".into())
             .w_full()
             .h(Tab::container_height(cx))
             .bg(inactive_background_color)
+            .when(needs_traffic_light_padding, |this| {
+                this.child(ui::utils::apply_window_drag_handlers(
+                    h_flex()
+                        .id("system-window-tabs-traffic-light-spacer")
+                        .debug_selector(|| "system-window-tabs-traffic-light-spacer".into())
+                        .flex_none()
+                        .h_full()
+                        .w(px(ui::utils::TRAFFIC_LIGHT_PADDING))
+                        .bg(inactive_background_color),
+                    &self.window_drag,
+                    true,
+                ))
+            })
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _event, window, cx| {

@@ -21,7 +21,10 @@ use language::{Bias, Point};
 pub use scroll_amount::ScrollAmount;
 use settings::Settings;
 use std::{cmp::Ordering, time::Duration};
-use ui::scrollbars::ScrollbarAutoHide;
+use ui::scrollbars::{
+    AnimatedScalar, MACOS_SCROLLBAR_CONTRACT_DURATION, MACOS_SCROLLBAR_EXPAND_DURATION,
+    SCROLLBAR_HIDE_DURATION, SCROLLBAR_SHOW_DURATION, ScrollbarAutoHide,
+};
 use util::ResultExt;
 use workspace::{ItemId, WorkspaceId};
 
@@ -116,6 +119,7 @@ impl SharedScrollAnchor {
 pub enum ScrollbarThumbState {
     #[default]
     Idle,
+    TrackHovered,
     Hovered,
     Dragging,
 }
@@ -159,6 +163,9 @@ pub struct ScrollManager {
     show_scrollbars: bool,
     hide_scrollbar_task: Option<Task<()>>,
     active_scrollbar: Option<ActiveScrollbarState>,
+    scrollbar_opacity: AnimatedScalar,
+    vertical_scrollbar_expansion: AnimatedScalar,
+    horizontal_scrollbar_expansion: AnimatedScalar,
     visible_line_count: Option<f64>,
     visible_column_count: Option<f64>,
     forbid_vertical_scroll: bool,
@@ -181,6 +188,9 @@ impl ScrollManager {
             show_scrollbars: true,
             hide_scrollbar_task: None,
             active_scrollbar: None,
+            scrollbar_opacity: AnimatedScalar::new(1.0),
+            vertical_scrollbar_expansion: AnimatedScalar::new(0.0),
+            horizontal_scrollbar_expansion: AnimatedScalar::new(0.0),
             last_autoscroll: None,
             visible_line_count: None,
             visible_column_count: None,
@@ -423,31 +433,89 @@ impl ScrollManager {
         WasScrolled(true)
     }
 
-    pub fn show_scrollbars(&mut self, window: &mut Window, cx: &mut Context<Editor>) {
+    pub fn show_scrollbars(&mut self, _window: &mut Window, cx: &mut Context<Editor>) {
         if !self.show_scrollbars {
             self.show_scrollbars = true;
             cx.notify();
         }
 
         if cx.default_global::<ScrollbarAutoHide>().should_hide() {
-            self.hide_scrollbar_task = Some(cx.spawn_in(window, async move |editor, cx| {
-                cx.background_executor()
-                    .timer(SCROLLBAR_SHOW_INTERVAL)
-                    .await;
-                editor
-                    .update(cx, |editor, cx| {
-                        editor.scroll_manager.show_scrollbars = false;
-                        cx.notify();
-                    })
-                    .log_err();
-            }));
+            if self.active_scrollbar.is_some() {
+                self.hide_scrollbar_task = None;
+            } else {
+                self.schedule_hide_scrollbars(cx);
+            }
         } else {
             self.hide_scrollbar_task = None;
         }
     }
 
+    fn schedule_hide_scrollbars(&mut self, cx: &mut Context<Editor>) {
+        self.hide_scrollbar_task = Some(cx.spawn(async move |editor, cx| {
+            cx.background_executor()
+                .timer(SCROLLBAR_SHOW_INTERVAL)
+                .await;
+            editor
+                .update(cx, |editor, cx| {
+                    if editor.scroll_manager.active_scrollbar.is_none() {
+                        editor.scroll_manager.show_scrollbars = false;
+                        cx.notify();
+                    }
+                    editor.scroll_manager.hide_scrollbar_task = None;
+                })
+                .log_err();
+        }));
+    }
+
     pub fn scrollbars_visible(&self) -> bool {
         self.show_scrollbars
+    }
+
+    pub fn scrollbar_opacity(&self) -> f32 {
+        self.scrollbar_opacity.value()
+    }
+
+    pub fn advance_scrollbar_animations(
+        &mut self,
+        target_visible: bool,
+        vertical_expanded: bool,
+        horizontal_expanded: bool,
+        reduce_motion: bool,
+    ) -> (f32, f32, f32, bool) {
+        let (opacity, opacity_animating) = self.scrollbar_opacity.advance(
+            if target_visible { 1.0 } else { 0.0 },
+            if target_visible {
+                SCROLLBAR_SHOW_DURATION
+            } else {
+                SCROLLBAR_HIDE_DURATION
+            },
+            reduce_motion,
+        );
+        let (vertical_expansion, vertical_animating) = self.vertical_scrollbar_expansion.advance(
+            if vertical_expanded { 1.0 } else { 0.0 },
+            if vertical_expanded {
+                MACOS_SCROLLBAR_EXPAND_DURATION
+            } else {
+                MACOS_SCROLLBAR_CONTRACT_DURATION
+            },
+            reduce_motion,
+        );
+        let (horizontal_expansion, horizontal_animating) =
+            self.horizontal_scrollbar_expansion.advance(
+                if horizontal_expanded { 1.0 } else { 0.0 },
+                if horizontal_expanded {
+                    MACOS_SCROLLBAR_EXPAND_DURATION
+                } else {
+                    MACOS_SCROLLBAR_CONTRACT_DURATION
+                },
+                reduce_motion,
+            );
+        (
+            opacity,
+            vertical_expansion,
+            horizontal_expansion,
+            opacity_animating || vertical_animating || horizontal_animating,
+        )
     }
 
     pub fn has_autoscroll_request(&self) -> bool {
@@ -473,6 +541,16 @@ impl ScrollManager {
         self.active_scrollbar
             .as_ref()
             .is_some_and(|scrollbar| scrollbar.thumb_state == ScrollbarThumbState::Dragging)
+    }
+
+    pub fn set_hovered_scroll_track_axis(&mut self, axis: Axis, cx: &mut Context<Editor>) {
+        self.update_active_scrollbar_state(
+            Some(ActiveScrollbarState::new(
+                axis,
+                ScrollbarThumbState::TrackHovered,
+            )),
+            cx,
+        );
     }
 
     pub fn set_hovered_scroll_thumb_axis(&mut self, axis: Axis, cx: &mut Context<Editor>) {
@@ -505,7 +583,15 @@ impl ScrollManager {
         cx: &mut Context<Editor>,
     ) {
         if self.active_scrollbar != new_state {
+            let became_inactive = new_state.is_none();
             self.active_scrollbar = new_state;
+            if became_inactive {
+                if self.show_scrollbars && cx.default_global::<ScrollbarAutoHide>().should_hide() {
+                    self.schedule_hide_scrollbars(cx);
+                }
+            } else {
+                self.hide_scrollbar_task = None;
+            }
             cx.notify();
         }
     }

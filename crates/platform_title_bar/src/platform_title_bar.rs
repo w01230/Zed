@@ -57,15 +57,19 @@ pub struct SidebarWindowControls {
 
 impl SidebarWindowControls {
     pub fn new(sidebar_side: SidebarSide, window: &Window, cx: &App) -> Self {
-        let visible = !window.is_fullscreen()
-            && !window.is_simple_fullscreen()
-            && TitleBarSettings::is_title_bar_visible(window, cx);
+        let not_fullscreen = !window.is_fullscreen() && !window.is_simple_fullscreen();
+        let title_bar_visible = TitleBarSettings::is_title_bar_visible(window, cx);
         let is_macos = cfg!(target_os = "macos");
         let on_left = sidebar_side == SidebarSide::Left;
+        let traffic_lights = not_fullscreen
+            && is_macos
+            && on_left
+            && (title_bar_visible || TitleBarSettings::keep_macos_traffic_lights_when_hidden(cx));
+        let non_macos_visible = not_fullscreen && !is_macos && title_bar_visible;
         Self {
-            traffic_lights: visible && is_macos && on_left,
-            left: visible && !is_macos && on_left,
-            right: visible && !is_macos && !on_left,
+            traffic_lights,
+            left: non_macos_visible && on_left,
+            right: non_macos_visible && !on_left,
         }
     }
 }

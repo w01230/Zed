@@ -282,6 +282,9 @@ pub struct Dock {
     restoration: DockRestoreState,
     zoom_layer_open: bool,
     modal_layer: Entity<ModalLayer>,
+    has_macos_traffic_lights: bool,
+    traffic_light_accessory: Option<AnyView>,
+    window_drag: ui::utils::WindowDragState,
     _subscriptions: [Subscription; 2],
 }
 
@@ -449,6 +452,9 @@ impl Dock {
                 restoration: DockRestoreState::Restoring { pending: None },
                 zoom_layer_open: false,
                 modal_layer,
+                has_macos_traffic_lights: false,
+                traffic_light_accessory: None,
+                window_drag: Default::default(),
             }
         });
 
@@ -475,7 +481,17 @@ impl Dock {
         })
         .detach();
 
+        let mut was_visible = false;
         cx.observe_in(&dock, window, move |workspace, dock, window, cx| {
+            let is_visible = dock.read(cx).visible_entry().is_some();
+            if position == DockPosition::Left && is_visible != was_visible {
+                was_visible = is_visible;
+                if workspace.show_macos_traffic_lights_without_title_bar()
+                    && workspace.titlebar_item().is_none()
+                {
+                    cx.notify();
+                }
+            }
             if dock.read(cx).is_open()
                 && let Some(panel) = dock.read(cx).active_panel()
                 && panel.is_zoomed(window, cx)
@@ -956,6 +972,51 @@ impl Dock {
         Some(&panel_entry.panel)
     }
 
+    pub fn has_macos_traffic_lights(&self) -> bool {
+        self.has_macos_traffic_lights
+    }
+
+    pub fn traffic_light_accessory(&self) -> Option<&AnyView> {
+        self.traffic_light_accessory.as_ref()
+    }
+
+    pub fn set_macos_traffic_lights(
+        &mut self,
+        has_macos_traffic_lights: bool,
+        traffic_light_accessory: Option<AnyView>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.set_macos_traffic_lights_without_notify(
+            has_macos_traffic_lights,
+            traffic_light_accessory,
+        ) {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_macos_traffic_lights_without_notify(
+        &mut self,
+        has_macos_traffic_lights: bool,
+        traffic_light_accessory: Option<AnyView>,
+    ) -> bool {
+        let accessory_changed = self
+            .traffic_light_accessory
+            .as_ref()
+            .map(AnyView::entity_id)
+            != traffic_light_accessory.as_ref().map(AnyView::entity_id);
+        if self.has_macos_traffic_lights != has_macos_traffic_lights || accessory_changed {
+            self.has_macos_traffic_lights = has_macos_traffic_lights;
+            self.traffic_light_accessory = traffic_light_accessory;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn has_visible_panel(&self) -> bool {
+        self.visible_entry().is_some()
+    }
+
     fn visible_entry(&self) -> Option<&PanelEntry> {
         if self.is_open {
             self.active_panel_entry()
@@ -1323,6 +1384,9 @@ impl Render for Dock {
                 }
             };
 
+            let show_traffic_light_header =
+                self.position == DockPosition::Left && self.has_macos_traffic_lights;
+
             div()
                 .id("dock-panel")
                 .key_context(dispatch_context)
@@ -1349,11 +1413,52 @@ impl Render for Dock {
                             Axis::Horizontal => this.w_full().h_full(),
                             Axis::Vertical => this.h_full().w_full(),
                         })
+                        .when(show_traffic_light_header, |this| {
+                            this.v_flex().child(ui::utils::apply_window_drag_handlers(
+                                h_flex()
+                                    .id("left-dock-traffic-light-header")
+                                    .debug_selector(|| "left-dock-traffic-light-header".into())
+                                    .flex_none()
+                                    .w_full()
+                                    .h(ui::Tab::container_height(cx))
+                                    .pl(px(ui::utils::TRAFFIC_LIGHT_PADDING))
+                                    .items_center()
+                                    .overflow_hidden()
+                                    .bg(cx.theme().colors().panel_background)
+                                    .border_b_1()
+                                    .border_color(cx.theme().colors().border)
+                                    .when_some(
+                                        self.traffic_light_accessory.clone(),
+                                        |header, accessory| {
+                                            header.child(
+                                                h_flex()
+                                                    .h_full()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .items_center()
+                                                    .child(accessory),
+                                            )
+                                        },
+                                    ),
+                                &self.window_drag,
+                                true,
+                            ))
+                        })
                         .child(
-                            entry
-                                .panel
-                                .to_any()
-                                .cached(StyleRefinement::default().v_flex().size_full()),
+                            div()
+                                .map(|this| {
+                                    if show_traffic_light_header {
+                                        this.flex_1().min_h_0().w_full()
+                                    } else {
+                                        this.size_full()
+                                    }
+                                })
+                                .child(
+                                    entry
+                                        .panel
+                                        .to_any()
+                                        .cached(StyleRefinement::default().v_flex().size_full()),
+                                ),
                         ),
                 )
                 .when(self.resizable(cx), |this| {

@@ -620,6 +620,9 @@
   "title_bar": {
     // When to show the title bar: "always" | "never" | "hide_in_full_screen".
     "show": "always",
+    // (macOS only) Whether to keep the native window control buttons (close, minimize, maximize)
+    // visible when the title bar is hidden.
+    "show_traffic_lights": true,
     // Whether to show git status indicators on the branch icon in the titlebar.
     "show_branch_status_icon": false,
     // Whether to show the branch name button in the titlebar.

@@ -1650,6 +1650,18 @@ struct DispatchingKeystrokes {
 /// A `Workspace` usually consists of 1 or more projects, a central pane group, 3 docks and a status bar.
 /// The `Workspace` owns everybody's state and serves as a default, "global context",
 /// that can be used to register a global action to be triggered from any place in the window.
+/// Identifies which UI surface currently occupies the top-left corner of the window
+/// and reserves space for the native macOS traffic lights when the title bar is hidden.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TopLeftTrafficLightOwner {
+    None,
+    LeftSidebar,
+    SystemWindowTabs,
+    LeftDock,
+    TopLeftPane(Entity<Pane>),
+    FallbackTopBar,
+}
+
 pub struct Workspace {
     weak_self: WeakEntity<Self>,
     workspace_actions: Vec<Box<dyn Fn(Div, &Workspace, &mut Window, &mut Context<Self>) -> Div>>,
@@ -1671,6 +1683,9 @@ pub struct Workspace {
     toast_layer: Entity<ToastLayer>,
     titlebar_item: Option<AnyView>,
     window_tabs_item: Option<AnyView>,
+    traffic_light_accessory_item: Option<AnyView>,
+    show_macos_traffic_lights_without_title_bar: bool,
+    window_drag: ui::utils::WindowDragState,
     titlebar_focus_handle: FocusHandle,
     region_focus_handles: RegionFocusHandles,
     notifications: Notifications,
@@ -2168,6 +2183,9 @@ impl Workspace {
             toast_layer,
             titlebar_item: None,
             window_tabs_item: None,
+            traffic_light_accessory_item: None,
+            show_macos_traffic_lights_without_title_bar: false,
+            window_drag: Default::default(),
             titlebar_focus_handle: cx.focus_handle(),
             region_focus_handles: RegionFocusHandles::new(cx),
             notifications: Notifications::default(),
@@ -3488,8 +3506,14 @@ impl Workspace {
         &self.app_state.client
     }
 
-    pub fn set_titlebar_item(&mut self, item: AnyView, _: &mut Window, cx: &mut Context<Self>) {
+    pub fn set_titlebar_item(
+        &mut self,
+        item: AnyView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.titlebar_item = Some(item);
+        self.sync_top_left_traffic_light_chrome(window, cx);
         cx.notify();
     }
 
@@ -3498,6 +3522,7 @@ impl Workspace {
             if self.titlebar_focus_handle.contains_focused(window, cx) {
                 window.focus(&self.fallback_focus_handle(window, cx), cx);
             }
+            self.sync_top_left_traffic_light_chrome(window, cx);
             cx.notify();
         }
     }
@@ -3505,6 +3530,172 @@ impl Workspace {
     pub fn set_window_tabs_item(&mut self, item: AnyView, cx: &mut Context<Self>) {
         self.window_tabs_item = Some(item);
         cx.notify();
+    }
+
+    pub fn set_traffic_light_accessory_item(
+        &mut self,
+        item: Option<AnyView>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = self
+            .traffic_light_accessory_item
+            .as_ref()
+            .map(AnyView::entity_id)
+            != item.as_ref().map(AnyView::entity_id);
+        if changed {
+            self.traffic_light_accessory_item = item;
+            self.sync_top_left_traffic_light_chrome(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn traffic_light_accessory_item(&self) -> Option<AnyView> {
+        self.traffic_light_accessory_item.clone()
+    }
+
+    pub fn set_show_macos_traffic_lights_without_title_bar(
+        &mut self,
+        show: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.show_macos_traffic_lights_without_title_bar != show {
+            self.show_macos_traffic_lights_without_title_bar = show;
+            self.sync_top_left_traffic_light_chrome(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn sync_top_left_traffic_light_chrome(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let traffic_light_owner = self.top_left_traffic_light_owner(window, cx);
+        let allow_tab_bar_window_drag = self.titlebar_item.is_none()
+            && !window.is_fullscreen()
+            && !window.is_simple_fullscreen();
+
+        let left_dock_owns_traffic_lights =
+            matches!(traffic_light_owner, TopLeftTrafficLightOwner::LeftDock);
+        let left_dock_accessory = left_dock_owns_traffic_lights
+            .then(|| self.traffic_light_accessory_item.clone())
+            .flatten();
+        self.left_dock.update(cx, |dock, cx| {
+            dock.set_macos_traffic_lights(left_dock_owns_traffic_lights, left_dock_accessory, cx);
+        });
+
+        let traffic_light_pane = match &traffic_light_owner {
+            TopLeftTrafficLightOwner::TopLeftPane(pane) => Some(pane.clone()),
+            _ => None,
+        };
+        for pane in self.center.panes() {
+            let owns = traffic_light_pane.as_ref() == Some(pane);
+            let pane_accessory = owns
+                .then(|| self.traffic_light_accessory_item.clone())
+                .flatten();
+            pane.update(cx, |pane, cx| {
+                pane.set_title_bar_chrome_state(
+                    owns,
+                    pane_accessory,
+                    allow_tab_bar_window_drag,
+                    cx,
+                );
+            });
+        }
+    }
+
+    pub fn show_macos_traffic_lights_without_title_bar(&self) -> bool {
+        self.show_macos_traffic_lights_without_title_bar
+    }
+
+    fn system_window_tabs_visible(&self, window: &Window, cx: &App) -> bool {
+        if self.window_tabs_item.is_none() {
+            return false;
+        }
+        let use_system_window_tabs = WorkspaceSettings::get_global(cx).use_system_window_tabs;
+        let Some(controller) = cx.try_global::<SystemWindowTabController>() else {
+            return false;
+        };
+        let visible = controller.is_visible();
+        let number_of_tabs = controller
+            .tabs(window.window_handle().window_id())
+            .map_or(1, |tabs| tabs.len())
+            .max(1);
+        (window.tab_bar_visible() || visible) && (use_system_window_tabs || number_of_tabs > 1)
+    }
+
+    fn is_left_sidebar_open(&self, cx: &App) -> bool {
+        self.multi_workspace
+            .as_ref()
+            .and_then(|mw| mw.upgrade())
+            .is_some_and(|mw| {
+                let state = mw.read(cx).sidebar_render_state(cx);
+                state.open && state.side == SidebarSide::Left
+            })
+    }
+
+    pub fn top_left_traffic_light_owner(
+        &self,
+        window: &Window,
+        cx: &mut App,
+    ) -> TopLeftTrafficLightOwner {
+        if !cfg!(target_os = "macos")
+            || window.is_fullscreen()
+            || window.is_simple_fullscreen()
+            || self.titlebar_item.is_some()
+            || !self.show_macos_traffic_lights_without_title_bar
+        {
+            return TopLeftTrafficLightOwner::None;
+        }
+
+        if self.is_left_sidebar_open(cx) {
+            return TopLeftTrafficLightOwner::LeftSidebar;
+        }
+
+        if self.system_window_tabs_visible(window, cx) {
+            return TopLeftTrafficLightOwner::SystemWindowTabs;
+        }
+
+        if let Some(zoomed) = self.zoomed.as_ref().and_then(|view| view.upgrade()) {
+            if self.zoomed_position.is_some()
+                || WorkspaceSettings::get_global(cx).zoomed_padding
+                || self.centered_layout
+            {
+                return TopLeftTrafficLightOwner::FallbackTopBar;
+            }
+            if let Ok(zoomed_pane) = zoomed.downcast::<Pane>() {
+                let has_tab_bar =
+                    zoomed_pane.update(cx, |pane, cx| pane.is_displaying_tab_bar(window, cx));
+                if has_tab_bar {
+                    return TopLeftTrafficLightOwner::TopLeftPane(zoomed_pane);
+                }
+            }
+            return TopLeftTrafficLightOwner::FallbackTopBar;
+        }
+
+        if self.left_dock.read(cx).has_visible_panel() {
+            return TopLeftTrafficLightOwner::LeftDock;
+        }
+
+        let pad_center_pane = self.centered_layout
+            && self.center.panes().len() == 1
+            && self.active_item(cx).is_some()
+            && Self::adjust_padding(
+                WorkspaceSettings::get_global(cx)
+                    .centered_layout
+                    .left_padding
+                    .map(|padding| padding.0),
+            ) > 0.0;
+        if pad_center_pane || self.maximized_pane.is_some() {
+            return TopLeftTrafficLightOwner::FallbackTopBar;
+        }
+
+        let top_left_pane = self.center.first_pane();
+        let has_tab_bar =
+            top_left_pane.update(cx, |pane, cx| pane.is_displaying_tab_bar(window, cx));
+        if has_tab_bar {
+            TopLeftTrafficLightOwner::TopLeftPane(top_left_pane)
+        } else {
+            TopLeftTrafficLightOwner::FallbackTopBar
+        }
     }
 
     pub fn set_prompt_for_new_path(&mut self, prompt: PromptForNewPath) {
@@ -6372,6 +6563,10 @@ impl Workspace {
                 cx.emit(Event::ItemAdded {
                     item: item.boxed_clone(),
                 });
+                if self.show_macos_traffic_lights_without_title_bar && self.titlebar_item.is_none()
+                {
+                    cx.notify();
+                }
             }
             pane::Event::Split { direction, mode } => {
                 match mode {
@@ -6453,6 +6648,10 @@ impl Workspace {
                 cx.emit(Event::ItemRemoved {
                     item_id: item.item_id(),
                 });
+                if self.show_macos_traffic_lights_without_title_bar && self.titlebar_item.is_none()
+                {
+                    cx.notify();
+                }
             }
             pane::Event::Focus => {
                 window.invalidate_character_coordinates();
@@ -10143,6 +10342,59 @@ impl Render for Workspace {
             .collect::<Vec<_>>();
         let bottom_dock_layout = WorkspaceSettings::get_global(cx).bottom_dock_layout;
 
+        let traffic_light_owner = self.top_left_traffic_light_owner(window, cx);
+        let allow_tab_bar_window_drag = self.titlebar_item.is_none()
+            && !window.is_fullscreen()
+            && !window.is_simple_fullscreen();
+
+        let left_dock_owns_traffic_lights =
+            matches!(traffic_light_owner, TopLeftTrafficLightOwner::LeftDock);
+        let left_dock_accessory = left_dock_owns_traffic_lights
+            .then(|| self.traffic_light_accessory_item.clone())
+            .flatten();
+        // `left_dock` is uncached and rendered directly below, so update without calling
+        // `cx.notify()` during `Prepaint`.
+        self.left_dock.update(cx, |dock, _| {
+            dock.set_macos_traffic_lights_without_notify(
+                left_dock_owns_traffic_lights,
+                left_dock_accessory,
+            );
+        });
+
+        let traffic_light_pane = match &traffic_light_owner {
+            TopLeftTrafficLightOwner::TopLeftPane(pane) => Some(pane.clone()),
+            _ => None,
+        };
+        let any_pane_needs_chrome_sync = self.center.panes().iter().any(|pane| {
+            let owns = traffic_light_pane.as_ref() == Some(pane);
+            let pane_accessory = owns
+                .then(|| self.traffic_light_accessory_item.clone())
+                .flatten();
+            let pane_ref = pane.read(cx);
+            pane_ref.has_macos_traffic_lights() != owns
+                || pane_ref.allow_tab_bar_window_drag() != allow_tab_bar_window_drag
+                || pane_ref.traffic_light_accessory().map(AnyView::entity_id)
+                    != pane_accessory.as_ref().map(AnyView::entity_id)
+        });
+        if any_pane_needs_chrome_sync {
+            // `Pane` is rendered via `.cached(...)`, so mutating and notifying during
+            // `DrawPhase::Prepaint` would neither invalidate this frame's cache nor schedule
+            // a follow-up frame. Defer synchronization until after draw completes.
+            let workspace = self.weak_self.clone();
+            window.defer(cx, move |window, cx| {
+                if let Some(workspace) = workspace.upgrade() {
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.sync_top_left_traffic_light_chrome(window, cx);
+                    });
+                }
+            });
+        }
+
+        let render_fallback_top_bar = matches!(
+            traffic_light_owner,
+            TopLeftTrafficLightOwner::FallbackTopBar
+        );
+
         let pane_render_context = PaneRenderContext {
             follower_states: &self.follower_states,
             active_call: self.active_call(),
@@ -10198,6 +10450,35 @@ impl Render for Workspace {
                         .w_full()
                         .child(item),
                 )
+            })
+            .when(render_fallback_top_bar, |this| {
+                this.child(ui::utils::apply_window_drag_handlers(
+                    h_flex()
+                        .id("traffic-light-top-bar")
+                        .debug_selector(|| "traffic-light-top-bar".into())
+                        .flex_none()
+                        .w_full()
+                        .h(ui::Tab::container_height(cx))
+                        .pl(px(ui::utils::TRAFFIC_LIGHT_PADDING))
+                        .items_center()
+                        .overflow_hidden()
+                        .bg(colors.tab_bar_background)
+                        .when_some(
+                            self.traffic_light_accessory_item.clone(),
+                            |bar, accessory| {
+                                bar.child(
+                                    h_flex()
+                                        .h_full()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .items_center()
+                                        .child(accessory),
+                                )
+                            },
+                        ),
+                    &self.window_drag,
+                    true,
+                ))
             })
             .children(self.window_tabs_item.clone())
             .on_modifiers_changed(move |_, _, cx| {

@@ -19,11 +19,11 @@ use collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use futures::{StreamExt, stream::FuturesUnordered};
 use git::{CopyFilePermalink, OpenFilePermalink};
 use gpui::{
-    Action, Anchor, AnyElement, App, AsyncWindowContext, ClickEvent, ClipboardItem, Context,
-    DragMoveEvent, Entity, EntityId, EventEmitter, ExternalPaths, FocusHandle, FocusOutEvent,
-    Focusable, KeyContext, MouseButton, NavigationDirection, Pixels, Point, PromptLevel, Render,
-    ScrollHandle, Subscription, Task, TaskExt, WeakEntity, WeakFocusHandle, Window, actions,
-    prelude::*,
+    Action, Anchor, AnyElement, AnyView, App, AsyncWindowContext, ClickEvent, ClipboardItem,
+    Context, DragMoveEvent, Entity, EntityId, EventEmitter, ExternalPaths, FocusHandle,
+    FocusOutEvent, Focusable, KeyContext, MouseButton, NavigationDirection, Pixels, Point,
+    PromptLevel, Render, ScrollHandle, Subscription, Task, TaskExt, WeakEntity, WeakFocusHandle,
+    Window, actions, prelude::*,
 };
 use itertools::Itertools;
 use language::{Capability, DiagnosticSeverity};
@@ -452,6 +452,10 @@ pub struct Pane {
     /// If a certain project item wants to get recreated with specific data, it can persist its data before the recreation here.
     pub project_item_restoration_data: HashMap<ProjectItemKind, Box<dyn Any + Send>>,
     welcome_page: Option<Entity<crate::welcome::WelcomePage>>,
+    has_macos_traffic_lights: bool,
+    traffic_light_accessory: Option<AnyView>,
+    allow_tab_bar_window_drag: bool,
+    window_drag: ui::utils::WindowDragState,
 }
 
 pub struct ActivationHistoryEntry {
@@ -621,6 +625,49 @@ impl Pane {
             diagnostic_summary_update: Task::ready(()),
             project_item_restoration_data: HashMap::default(),
             welcome_page: None,
+            has_macos_traffic_lights: false,
+            traffic_light_accessory: None,
+            allow_tab_bar_window_drag: false,
+            window_drag: Default::default(),
+        }
+    }
+
+    pub fn is_displaying_tab_bar(&self, window: &Window, cx: &mut Context<Self>) -> bool {
+        self.active_item().is_some() && (self.should_display_tab_bar)(window, cx)
+    }
+
+    pub fn has_macos_traffic_lights(&self) -> bool {
+        self.has_macos_traffic_lights
+    }
+
+    pub fn traffic_light_accessory(&self) -> Option<&AnyView> {
+        self.traffic_light_accessory.as_ref()
+    }
+
+    pub fn allow_tab_bar_window_drag(&self) -> bool {
+        self.allow_tab_bar_window_drag
+    }
+
+    pub fn set_title_bar_chrome_state(
+        &mut self,
+        has_macos_traffic_lights: bool,
+        traffic_light_accessory: Option<AnyView>,
+        allow_tab_bar_window_drag: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let accessory_changed = self
+            .traffic_light_accessory
+            .as_ref()
+            .map(AnyView::entity_id)
+            != traffic_light_accessory.as_ref().map(AnyView::entity_id);
+        if self.has_macos_traffic_lights != has_macos_traffic_lights
+            || self.allow_tab_bar_window_drag != allow_tab_bar_window_drag
+            || accessory_changed
+        {
+            self.has_macos_traffic_lights = has_macos_traffic_lights;
+            self.traffic_light_accessory = traffic_light_accessory;
+            self.allow_tab_bar_window_drag = allow_tab_bar_window_drag;
+            cx.notify();
         }
     }
 
@@ -3591,6 +3638,35 @@ impl Pane {
         cx: &mut Context<Pane>,
     ) -> TabBar {
         tab_bar
+            .when(self.has_macos_traffic_lights, |tab_bar| {
+                tab_bar.leading_child(ui::utils::apply_window_drag_handlers(
+                    h_flex()
+                        .id("pane-traffic-light-spacer")
+                        .debug_selector(|| "pane-traffic-light-spacer".into())
+                        .flex_none()
+                        .h_full()
+                        .min_w(px(ui::utils::TRAFFIC_LIGHT_PADDING))
+                        .max_w(px(ui::utils::TRAFFIC_LIGHT_PADDING + 180.))
+                        .pl(px(ui::utils::TRAFFIC_LIGHT_PADDING))
+                        .items_center()
+                        .overflow_hidden()
+                        .border_b_1()
+                        .border_r_1()
+                        .border_color(cx.theme().colors().border)
+                        .when_some(self.traffic_light_accessory.clone(), |spacer, accessory| {
+                            spacer.child(
+                                h_flex()
+                                    .h_full()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .items_center()
+                                    .child(accessory),
+                            )
+                        }),
+                    &self.window_drag,
+                    true,
+                ))
+            })
             .when(
                 self.display_nav_history_buttons.unwrap_or_default(),
                 |tab_bar| {
@@ -3754,6 +3830,9 @@ impl Pane {
                     window.dispatch_action(this.double_click_dispatch_action.boxed_clone(), cx);
                 }
             }))
+            .when(self.allow_tab_bar_window_drag, |this| {
+                ui::utils::apply_window_drag_handlers(this, &self.window_drag, false)
+            })
     }
 
     fn render_pinned_tab_bar_drop_target(&self, cx: &mut Context<Pane>) -> impl IntoElement {
@@ -3768,6 +3847,9 @@ impl Pane {
             // HACK: This empty child is currently necessary to force the drop target to appear
             // despite us setting a min width above.
             .child("")
+            .when(self.allow_tab_bar_window_drag, |this| {
+                ui::utils::apply_window_drag_handlers(this, &self.window_drag, false)
+            })
             .drag_over::<DraggedTab>(|bar, _, _, cx| {
                 bar.bg(cx.theme().colors().drop_target_background)
             })

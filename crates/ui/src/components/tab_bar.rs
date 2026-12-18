@@ -7,6 +7,7 @@ use crate::prelude::*;
 #[derive(IntoElement, RegisterComponent)]
 pub struct TabBar {
     id: ElementId,
+    leading_child: Option<AnyElement>,
     start_children: SmallVec<[AnyElement; 2]>,
     children: SmallVec<[AnyElement; 2]>,
     end_children: SmallVec<[AnyElement; 2]>,
@@ -17,11 +18,17 @@ impl TabBar {
     pub fn new(id: impl Into<ElementId>) -> Self {
         Self {
             id: id.into(),
+            leading_child: None,
             start_children: SmallVec::new(),
             children: SmallVec::new(),
             end_children: SmallVec::new(),
             scroll_handle: None,
         }
+    }
+
+    pub fn leading_child(mut self, child: impl IntoElement) -> Self {
+        self.leading_child = Some(child.into_any_element());
+        self
     }
 
     pub fn track_scroll(mut self, scroll_handle: &ScrollHandle) -> Self {
@@ -99,6 +106,7 @@ impl RenderOnce for TabBar {
             .w_full()
             .h(Tab::container_height(cx))
             .bg(cx.theme().colors().tab_bar_background)
+            .children(self.leading_child)
             .when(!self.start_children.is_empty(), |this| {
                 this.child(
                     h_flex()

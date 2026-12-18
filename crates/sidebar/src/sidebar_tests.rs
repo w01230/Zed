@@ -2882,15 +2882,28 @@ async fn test_headers_follow_title_bar_visibility(cx: &mut TestAppContext) {
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
     let (sidebar, _panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
 
-    let thread_list = header_search_offsets("sidebar-header-search", cx);
-    assert_eq!(thread_list.hidden, thread_list.fullscreen);
-    assert_ne!(thread_list.hidden, thread_list.shown);
+    // By default on macOS, traffic lights remain visible when the title bar is hidden.
+    let thread_list = header_search_offsets("sidebar-header-search", true, cx);
+    assert_eq!(thread_list.hidden, thread_list.shown);
+    assert_ne!(thread_list.hidden, thread_list.fullscreen);
+
+    // Opting out via `show_traffic_lights: false` drops the traffic light inset when hidden.
+    let thread_list_no_lights = header_search_offsets("sidebar-header-search", false, cx);
+    assert_eq!(
+        thread_list_no_lights.hidden,
+        thread_list_no_lights.fullscreen
+    );
+    assert_ne!(thread_list_no_lights.hidden, thread_list_no_lights.shown);
 
     sidebar.update_in(cx, |sidebar, window, cx| sidebar.show_archive(window, cx));
     cx.run_until_parked();
-    let archive = header_search_offsets("threads-archive-header-search", cx);
-    assert_eq!(archive.hidden, archive.fullscreen);
-    assert_ne!(archive.hidden, archive.shown);
+    let archive = header_search_offsets("threads-archive-header-search", true, cx);
+    assert_eq!(archive.hidden, archive.shown);
+    assert_ne!(archive.hidden, archive.fullscreen);
+
+    let archive_no_lights = header_search_offsets("threads-archive-header-search", false, cx);
+    assert_eq!(archive_no_lights.hidden, archive_no_lights.fullscreen);
+    assert_ne!(archive_no_lights.hidden, archive_no_lights.shown);
 }
 
 #[gpui::test]
@@ -18078,12 +18091,15 @@ struct HeaderSearchOffsets {
 #[cfg(target_os = "macos")]
 fn header_search_offsets(
     selector: &'static str,
+    show_traffic_lights: bool,
     cx: &mut VisualTestContext,
 ) -> HeaderSearchOffsets {
     let offset = |visibility, cx: &mut VisualTestContext| {
         cx.update_global::<SettingsStore, _>(|store, cx| {
             store.update_user_settings(cx, |settings| {
-                settings.title_bar.get_or_insert_default().show = Some(visibility);
+                let title_bar = settings.title_bar.get_or_insert_default();
+                title_bar.show = Some(visibility);
+                title_bar.show_traffic_lights = Some(show_traffic_lights);
             });
         });
         cx.run_until_parked();

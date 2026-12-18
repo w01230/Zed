@@ -980,6 +980,7 @@ pub struct Sidebar {
     /// Display names of other release channels that have threads available to
     /// import.
     cross_channel_import_channels: Vec<SharedString>,
+    window_drag: ui::utils::WindowDragState,
 }
 
 impl Sidebar {
@@ -1123,6 +1124,7 @@ impl Sidebar {
             update_task: None,
             import_banners_use_verbose_labels: None,
             cross_channel_import_channels: Vec::new(),
+            window_drag: Default::default(),
         }
     }
 
@@ -7618,8 +7620,13 @@ impl Sidebar {
         };
 
         h_flex()
+            .id("sidebar-header")
             .debug_selector(|| "sidebar-header".into())
             .h(header_height)
+            .when(
+                !window.is_fullscreen() && !window.is_simple_fullscreen(),
+                |this| ui::utils::apply_window_drag_handlers(this, &self.window_drag, true),
+            )
             .map(|header| {
                 if !title_bar_visible {
                     return header.mt_px();
@@ -7656,35 +7663,54 @@ impl Sidebar {
                         this.child(Divider::vertical().color(ui::DividerColor::Border))
                     })
                     .child(
-                        div()
-                            .debug_selector(|| "sidebar-header-search".into())
-                            .ml_1()
-                            .child(
-                                Icon::new(IconName::MagnifyingGlass)
-                                    .size(IconSize::Small)
-                                    .color(Color::Muted),
-                            ),
-                    )
-                    .child(self.render_filter_input(cx))
-                    .child(
                         h_flex()
+                            .min_w_0()
+                            .flex_1()
                             .gap_1()
-                            .when(
-                                self.selection.is_some()
-                                    && !self.filter_editor.focus_handle(cx).is_focused(window),
-                                |this| this.child(KeyBinding::for_action(&FocusSidebarFilter, cx)),
+                            .items_center()
+                            .occlude()
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                div()
+                                    .debug_selector(|| "sidebar-header-search".into())
+                                    .ml_1()
+                                    .child(
+                                        Icon::new(IconName::MagnifyingGlass)
+                                            .size(IconSize::Small)
+                                            .color(Color::Muted),
+                                    ),
                             )
-                            .when(has_query, |this| {
-                                this.child(
-                                    IconButton::new("clear_filter", IconName::Close)
-                                        .icon_size(IconSize::Small)
-                                        .tooltip(Tooltip::text("Clear Search"))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.reset_filter_editor_text(window, cx);
-                                            this.update_entries(cx);
-                                        })),
-                                )
-                            }),
+                            .child(self.render_filter_input(cx))
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .when(
+                                        self.selection.is_some()
+                                            && !self
+                                                .filter_editor
+                                                .focus_handle(cx)
+                                                .is_focused(window),
+                                        |this| {
+                                            this.child(KeyBinding::for_action(
+                                                &FocusSidebarFilter,
+                                                cx,
+                                            ))
+                                        },
+                                    )
+                                    .when(has_query, |this| {
+                                        this.child(
+                                            IconButton::new("clear_filter", IconName::Close)
+                                                .icon_size(IconSize::Small)
+                                                .tooltip(Tooltip::text("Clear Search"))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.reset_filter_editor_text(window, cx);
+                                                    this.update_entries(cx);
+                                                })),
+                                        )
+                                    }),
+                            ),
                     )
             })
             .when(right_window_controls, |this| {

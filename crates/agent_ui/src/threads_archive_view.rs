@@ -157,6 +157,7 @@ pub struct ThreadsArchiveView {
     archived_branch_names: HashMap<ThreadId, HashMap<PathBuf, String>>,
     _load_branch_names_task: Task<()>,
     thread_filter: ThreadFilter,
+    window_drag: ui::utils::WindowDragState,
 }
 
 impl ThreadsArchiveView {
@@ -231,6 +232,7 @@ impl ThreadsArchiveView {
             archived_branch_names: HashMap::default(),
             _load_branch_names_task: Task::ready(()),
             thread_filter: ThreadFilter::All,
+            window_drag: Default::default(),
         };
 
         this.update_items(cx);
@@ -870,8 +872,13 @@ impl ThreadsArchiveView {
             self.selection.is_some() && !self.filter_editor.focus_handle(cx).is_focused(window);
 
         h_flex()
+            .id("threads-archive-header")
             .debug_selector(|| "threads-archive-header".into())
             .h(header_height)
+            .when(
+                !window.is_fullscreen() && !window.is_simple_fullscreen(),
+                |this| ui::utils::apply_window_drag_handlers(this, &self.window_drag, true),
+            )
             .map(|header| {
                 if !title_bar_visible {
                     return header.mt_px();
@@ -908,32 +915,43 @@ impl ThreadsArchiveView {
             })
             .child(
                 h_flex()
-                    .debug_selector(|| "threads-archive-header-search".into())
-                    .ml_1()
                     .min_w_0()
-                    .w_full()
+                    .flex_1()
                     .gap_1()
+                    .items_center()
+                    .occlude()
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
                     .child(
-                        Icon::new(IconName::MagnifyingGlass)
-                            .size(IconSize::Small)
-                            .color(Color::Muted),
+                        h_flex()
+                            .debug_selector(|| "threads-archive-header-search".into())
+                            .ml_1()
+                            .min_w_0()
+                            .w_full()
+                            .gap_1()
+                            .child(
+                                Icon::new(IconName::MagnifyingGlass)
+                                    .size(IconSize::Small)
+                                    .color(Color::Muted),
+                            )
+                            .child(self.filter_editor.clone()),
                     )
-                    .child(self.filter_editor.clone()),
+                    .when(show_focus_keybinding, |this| {
+                        this.child(KeyBinding::for_action(&FocusSidebarFilter, cx))
+                    })
+                    .when(has_query, |this| {
+                        this.child(
+                            IconButton::new("clear-filter", IconName::Close)
+                                .icon_size(IconSize::Small)
+                                .tooltip(Tooltip::text("Clear Search"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.reset_filter_editor_text(window, cx);
+                                    this.update_items(cx);
+                                })),
+                        )
+                    }),
             )
-            .when(show_focus_keybinding, |this| {
-                this.child(KeyBinding::for_action(&FocusSidebarFilter, cx))
-            })
-            .when(has_query, |this| {
-                this.child(
-                    IconButton::new("clear-filter", IconName::Close)
-                        .icon_size(IconSize::Small)
-                        .tooltip(Tooltip::text("Clear Search"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.reset_filter_editor_text(window, cx);
-                            this.update_items(cx);
-                        })),
-                )
-            })
             .when(right_window_controls, |this| {
                 this.children(Self::render_right_window_controls(window, cx))
             })

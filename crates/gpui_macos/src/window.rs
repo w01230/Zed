@@ -2059,7 +2059,13 @@ impl PlatformWindow for MacWindow {
                         )
                     };
                     if let Some(plan) = plan {
+                        let is_exit = matches!(plan, SimpleFullscreenPlan::Exit(_));
                         unsafe { apply_simple_fullscreen_plan(native_window, native_view, plan) };
+                        if is_exit {
+                            let mut lock = state.lock();
+                            lock.update_native_titlebar_visibility();
+                            lock.move_traffic_light();
+                        }
                     }
                 })
             })

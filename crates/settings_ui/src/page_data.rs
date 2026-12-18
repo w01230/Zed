@@ -4423,18 +4423,41 @@ fn window_and_layout_page() -> SettingsPage {
         ]
     }
 
-    fn title_bar_section() -> [SettingsPageItem; 13] {
+    fn title_bar_section() -> [SettingsPageItem; 14] {
         [
             SettingsPageItem::SectionHeader("Title Bar"),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Show Title Bar",
-                description: "When to show the title bar and its window controls.",
+                description: "When to show the title bar.",
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some("title_bar.show"),
                     pick: |settings_content| settings_content.title_bar.as_ref()?.show.as_ref(),
                     write: |settings_content, value, _| {
                         settings_content.title_bar.get_or_insert_default().show = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Show Traffic Lights",
+                description: "(macOS only) Keep native window control buttons visible when the title bar is hidden.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("title_bar.show_traffic_lights"),
+                    pick: |settings_content| {
+                        settings_content
+                            .title_bar
+                            .as_ref()?
+                            .show_traffic_lights
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .title_bar
+                            .get_or_insert_default()
+                            .show_traffic_lights = value;
                     },
                 }),
                 metadata: None,

@@ -46,11 +46,12 @@ use gpui::{
     Bounds, ClipboardItem, ContentMask, Context, Corners, CursorStyle, DispatchPhase, Edges,
     Element, ElementInputHandler, Entity, Focusable as _, Font, FontId, FontWeight,
     GlobalElementId, Hitbox, HitboxBehavior, Hsla, InteractiveElement, IntoElement, IsZero,
-    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
-    ParentElement, Pixels, ScaledPixels, ScrollHandle, ShapedLine, SharedString, Size,
-    StatefulInteractiveElement, Style, Styled, StyledText, TaskExt, TextAlign, TextRun,
-    TextStyleRefinement, UnderlineStyle, WeakEntity, Window, div, fill, outline, pattern_slash,
-    point, px, quad, relative, size, solid_background, transparent_black, underline_y_offset,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
+    MouseUpEvent, PaintQuad, ParentElement, Pixels, ScaledPixels, ScrollHandle, ShapedLine,
+    SharedString, Size, StatefulInteractiveElement, Style, Styled, StyledText, TaskExt, TextAlign,
+    TextRun, TextStyleRefinement, UnderlineStyle, WeakEntity, Window, div, fill, outline,
+    pattern_slash, point, px, quad, relative, size, solid_background, transparent_black,
+    underline_y_offset,
 };
 use itertools::Itertools;
 use language::{
@@ -89,7 +90,14 @@ use text::{BufferId, ToPoint as _};
 use theme::{ActiveTheme, Appearance, PlayerColor};
 use theme_settings::BufferLineHeight;
 use ui::utils::ensure_minimum_contrast;
-use ui::{ButtonLike, POPOVER_Y_PADDING, Tooltip, prelude::*, scrollbars::ShowScrollbar};
+use ui::{
+    ButtonLike, POPOVER_Y_PADDING, Tooltip,
+    prelude::*,
+    scrollbars::{
+        MACOS_SCROLLBAR_END_INSET, MACOS_SCROLLBAR_THUMB_BORDER_WIDTH, MacosScrollbarInteraction,
+        MacosScrollbarPalette, ShowScrollbar, macos_pill_bounds, macos_track_border_edges,
+    },
+};
 use unicode_segmentation::UnicodeSegmentation;
 use util::{ResultExt, debug_panic};
 use workspace::{
@@ -1560,7 +1568,11 @@ impl EditorElement {
             .then_some(content_offset)
             .unwrap_or_default();
 
-        Some(EditorScrollbars::from_scrollbar_axes(
+        let render_thumbs = show_scrollbars
+            || (cfg!(target_os = "macos")
+                && self.editor.read(cx).scroll_manager.scrollbar_opacity() > 0.0);
+
+        let mut scrollbars = EditorScrollbars::from_scrollbar_axes(
             ScrollbarAxes {
                 horizontal: scrollbar_settings.axes.horizontal
                     && self.editor.read(cx).show_scrollbars.horizontal,
@@ -1574,9 +1586,56 @@ impl EditorElement {
             right_margin,
             editor_width,
             show_scrollbars,
+            render_thumbs,
             self.editor.read(cx).scroll_manager.active_scrollbar_state(),
             window,
-        ))
+        );
+
+        if cfg!(target_os = "macos") {
+            let is_expanded = |layout: &ScrollbarLayout| {
+                layout.thumb_bounds.is_some()
+                    && matches!(
+                        layout.thumb_state,
+                        ScrollbarThumbState::TrackHovered
+                            | ScrollbarThumbState::Hovered
+                            | ScrollbarThumbState::Dragging
+                    )
+            };
+            let vertical_expanded = scrollbars.vertical.as_ref().is_some_and(is_expanded);
+            let horizontal_expanded = scrollbars.horizontal.as_ref().is_some_and(is_expanded);
+            let reduce_motion = cx.reduce_motion();
+            let (opacity, vertical_expansion, horizontal_expansion, animating) =
+                self.editor.update(cx, |editor, _| {
+                    editor.scroll_manager.advance_scrollbar_animations(
+                        show_scrollbars,
+                        vertical_expanded,
+                        horizontal_expanded,
+                        reduce_motion,
+                    )
+                });
+            if animating {
+                window.request_animation_frame();
+            }
+            scrollbars.opacity = opacity;
+            if opacity == 0.0 {
+                if let Some(vertical) = &mut scrollbars.vertical {
+                    vertical.thumb_bounds = None;
+                }
+                if let Some(horizontal) = &mut scrollbars.horizontal {
+                    horizontal.thumb_bounds = None;
+                }
+            }
+            if let Some(vertical) = &mut scrollbars.vertical {
+                vertical.expansion = vertical_expansion;
+            }
+            if let Some(horizontal) = &mut scrollbars.horizontal {
+                horizontal.expansion = horizontal_expansion;
+            }
+        } else {
+            scrollbars.opacity = if show_scrollbars { 1.0 } else { 0.0 };
+        }
+
+        Some(scrollbars)
     }
 
     fn layout_minimap(
@@ -6154,72 +6213,184 @@ impl EditorElement {
 
         for (scrollbar_layout, axis) in scrollbars_layout.iter_scrollbars() {
             let hitbox = &scrollbar_layout.hitbox;
-            if scrollbars_layout.visible {
-                let scrollbar_edges = match axis {
-                    ScrollbarAxis::Horizontal => Edges {
-                        top: Pixels::ZERO,
-                        right: Pixels::ZERO,
-                        bottom: Pixels::ZERO,
-                        left: Pixels::ZERO,
-                    },
-                    ScrollbarAxis::Vertical => Edges {
-                        top: Pixels::ZERO,
-                        right: Pixels::ZERO,
-                        bottom: Pixels::ZERO,
-                        left: ScrollbarLayout::BORDER_WIDTH,
-                    },
-                };
-
+            let should_paint = if cfg!(target_os = "macos") {
+                scrollbars_layout.opacity > 0.0
+            } else {
+                scrollbars_layout.visible
+            };
+            if should_paint {
                 window.paint_layer(|window| {
-                    window.paint_quad(quad(
-                        hitbox.bounds,
-                        Corners::default(),
-                        cx.theme().colors().scrollbar_track_background,
-                        scrollbar_edges,
-                        cx.theme().colors().scrollbar_track_border,
-                        BorderStyle::Solid,
-                    ));
-
-                    if axis == ScrollbarAxis::Vertical {
-                        let fast_markers =
-                            self.collect_fast_scrollbar_markers(layout, scrollbar_layout, cx);
-                        // Refresh slow scrollbar markers in the background. Below, we
-                        // paint whatever markers have already been computed.
-                        self.refresh_slow_scrollbar_markers(layout, scrollbar_layout, window, cx);
-
-                        let markers = self.editor.read(cx).scrollbar_marker_state.markers.clone();
-                        for marker in markers.iter().chain(&fast_markers) {
-                            let mut marker = marker.clone();
-                            marker.bounds.origin += hitbox.origin;
-                            window.paint_quad(marker);
-                        }
-                    }
-
-                    if let Some(thumb_bounds) = scrollbar_layout.thumb_bounds {
-                        let scrollbar_thumb_color = match scrollbar_layout.thumb_state {
-                            ScrollbarThumbState::Dragging => {
-                                cx.theme().colors().scrollbar_thumb_active_background
+                    if cfg!(target_os = "macos") {
+                        let interaction = match scrollbar_layout.thumb_state {
+                            ScrollbarThumbState::Dragging => MacosScrollbarInteraction::Dragging,
+                            ScrollbarThumbState::Hovered => MacosScrollbarInteraction::ThumbHovered,
+                            ScrollbarThumbState::TrackHovered => {
+                                MacosScrollbarInteraction::TrackHovered
                             }
-                            ScrollbarThumbState::Hovered => {
-                                cx.theme().colors().scrollbar_thumb_hover_background
-                            }
-                            ScrollbarThumbState::Idle => {
-                                cx.theme().colors().scrollbar_thumb_background
-                            }
+                            ScrollbarThumbState::Idle => MacosScrollbarInteraction::Idle,
                         };
+                        let palette = MacosScrollbarPalette::for_appearance(
+                            cx.theme().appearance(),
+                            interaction,
+                            scrollbar_layout.expansion,
+                            scrollbars_layout.opacity,
+                        );
+
+                        if scrollbar_layout.expansion > 0.0
+                            && scrollbar_layout.thumb_bounds.is_some()
+                        {
+                            let hover_track_bounds = match axis {
+                                ScrollbarAxis::Vertical => hitbox.bounds,
+                                ScrollbarAxis::Horizontal => Bounds::from_corners(
+                                    point(
+                                        scrollbar_layout.usable_track_range.start,
+                                        hitbox.bounds.top(),
+                                    ),
+                                    point(
+                                        scrollbar_layout.usable_track_range.end,
+                                        hitbox.bounds.bottom(),
+                                    ),
+                                ),
+                            };
+                            if hover_track_bounds.size.width > Pixels::ZERO
+                                && hover_track_bounds.size.height > Pixels::ZERO
+                            {
+                                window.paint_quad(quad(
+                                    hover_track_bounds,
+                                    Corners::default(),
+                                    palette.track_fill,
+                                    macos_track_border_edges(axis),
+                                    palette.track_border,
+                                    BorderStyle::Solid,
+                                ));
+                            }
+                        }
+
+                        if axis == ScrollbarAxis::Vertical {
+                            let fast_markers =
+                                self.collect_fast_scrollbar_markers(layout, scrollbar_layout, cx);
+                            // Refresh slow scrollbar markers in the background. Below, we
+                            // paint whatever markers have already been computed.
+                            self.refresh_slow_scrollbar_markers(
+                                layout,
+                                scrollbar_layout,
+                                window,
+                                cx,
+                            );
+
+                            let markers =
+                                self.editor.read(cx).scrollbar_marker_state.markers.clone();
+                            for marker in markers.iter().chain(&fast_markers) {
+                                let mut marker = marker.clone();
+                                marker.bounds.origin += hitbox.origin;
+                                if scrollbars_layout.opacity < 1.0
+                                    && let Some(color) = marker.background.as_solid()
+                                {
+                                    marker.background =
+                                        color.opacity(scrollbars_layout.opacity).into();
+                                }
+                                window.paint_quad(marker);
+                            }
+                        }
+
+                        if let Some(thumb_bounds) = scrollbar_layout.thumb_bounds {
+                            let pill_bounds = macos_pill_bounds(
+                                hitbox.bounds,
+                                scrollbar_layout.usable_track_range.clone(),
+                                thumb_bounds,
+                                axis,
+                                scrollbar_layout.expansion,
+                                true,
+                                MACOS_SCROLLBAR_END_INSET,
+                            );
+                            window.paint_quad(quad(
+                                pill_bounds,
+                                Corners::all(Pixels::MAX)
+                                    .clamp_radii_for_quad_size(pill_bounds.size),
+                                palette.thumb_fill,
+                                Edges::all(MACOS_SCROLLBAR_THUMB_BORDER_WIDTH),
+                                palette.thumb_border,
+                                BorderStyle::Solid,
+                            ));
+
+                            if any_scrollbar_dragged {
+                                window.set_window_cursor_style(CursorStyle::Arrow);
+                            } else {
+                                window.set_cursor_style(CursorStyle::Arrow, hitbox);
+                            }
+                        }
+                    } else {
+                        let scrollbar_edges = match axis {
+                            ScrollbarAxis::Horizontal => Edges {
+                                top: Pixels::ZERO,
+                                right: Pixels::ZERO,
+                                bottom: Pixels::ZERO,
+                                left: Pixels::ZERO,
+                            },
+                            ScrollbarAxis::Vertical => Edges {
+                                top: Pixels::ZERO,
+                                right: Pixels::ZERO,
+                                bottom: Pixels::ZERO,
+                                left: ScrollbarLayout::BORDER_WIDTH,
+                            },
+                        };
+
                         window.paint_quad(quad(
-                            thumb_bounds,
+                            hitbox.bounds,
                             Corners::default(),
-                            scrollbar_thumb_color,
+                            cx.theme().colors().scrollbar_track_background,
                             scrollbar_edges,
-                            cx.theme().colors().scrollbar_thumb_border,
+                            cx.theme().colors().scrollbar_track_border,
                             BorderStyle::Solid,
                         ));
 
-                        if any_scrollbar_dragged {
-                            window.set_window_cursor_style(CursorStyle::Arrow);
-                        } else {
-                            window.set_cursor_style(CursorStyle::Arrow, hitbox);
+                        if axis == ScrollbarAxis::Vertical {
+                            let fast_markers =
+                                self.collect_fast_scrollbar_markers(layout, scrollbar_layout, cx);
+                            // Refresh slow scrollbar markers in the background. Below, we
+                            // paint whatever markers have already been computed.
+                            self.refresh_slow_scrollbar_markers(
+                                layout,
+                                scrollbar_layout,
+                                window,
+                                cx,
+                            );
+
+                            let markers =
+                                self.editor.read(cx).scrollbar_marker_state.markers.clone();
+                            for marker in markers.iter().chain(&fast_markers) {
+                                let mut marker = marker.clone();
+                                marker.bounds.origin += hitbox.origin;
+                                window.paint_quad(marker);
+                            }
+                        }
+
+                        if let Some(thumb_bounds) = scrollbar_layout.thumb_bounds {
+                            let scrollbar_thumb_color = match scrollbar_layout.thumb_state {
+                                ScrollbarThumbState::Dragging => {
+                                    cx.theme().colors().scrollbar_thumb_active_background
+                                }
+                                ScrollbarThumbState::Hovered => {
+                                    cx.theme().colors().scrollbar_thumb_hover_background
+                                }
+                                ScrollbarThumbState::Idle | ScrollbarThumbState::TrackHovered => {
+                                    cx.theme().colors().scrollbar_thumb_background
+                                }
+                            };
+                            window.paint_quad(quad(
+                                thumb_bounds,
+                                Corners::default(),
+                                scrollbar_thumb_color,
+                                scrollbar_edges,
+                                cx.theme().colors().scrollbar_thumb_border,
+                                BorderStyle::Solid,
+                            ));
+
+                            if any_scrollbar_dragged {
+                                window.set_window_cursor_style(CursorStyle::Arrow);
+                            } else {
+                                window.set_cursor_style(CursorStyle::Arrow, hitbox);
+                            }
                         }
                     }
                 })
@@ -6277,6 +6448,10 @@ impl EditorElement {
                             editor
                                 .scroll_manager
                                 .set_hovered_scroll_thumb_axis(axis, cx);
+                        } else if cfg!(target_os = "macos") && layout.thumb_bounds.is_some() {
+                            editor
+                                .scroll_manager
+                                .set_hovered_scroll_track_axis(axis, cx);
                         } else {
                             editor.scroll_manager.reset_scrollbar_state(cx);
                         }
@@ -6291,19 +6466,42 @@ impl EditorElement {
             }
         });
 
+        window.on_mouse_event({
+            let editor = self.editor.clone();
+            move |_: &MouseExitEvent, phase, _window, cx| {
+                if phase == DispatchPhase::Capture {
+                    return;
+                }
+
+                editor.update(cx, |editor, cx| {
+                    if !editor.scroll_manager.any_scrollbar_dragged() {
+                        editor.scroll_manager.reset_scrollbar_state(cx);
+                    }
+                });
+            }
+        });
+
         if any_scrollbar_dragged {
             window.on_mouse_event({
                 let editor = self.editor.clone();
-                move |_: &MouseUpEvent, phase, window, cx| {
+                move |event: &MouseUpEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture {
                         return;
                     }
 
                     editor.update(cx, |editor, cx| {
-                        if let Some((_, axis)) = scrollbars_layout.get_hovered_axis(window) {
-                            editor
-                                .scroll_manager
-                                .set_hovered_scroll_thumb_axis(axis, cx);
+                        if let Some((layout, axis)) = scrollbars_layout.get_hovered_axis(window) {
+                            if layout.thumb_hovered(&event.position) {
+                                editor
+                                    .scroll_manager
+                                    .set_hovered_scroll_thumb_axis(axis, cx);
+                            } else if cfg!(target_os = "macos") && layout.thumb_bounds.is_some() {
+                                editor
+                                    .scroll_manager
+                                    .set_hovered_scroll_track_axis(axis, cx);
+                            } else {
+                                editor.scroll_manager.reset_scrollbar_state(cx);
+                            }
                         } else {
                             editor.scroll_manager.reset_scrollbar_state(cx);
                         }
@@ -6708,7 +6906,9 @@ impl EditorElement {
                 layout.minimap.paint(window, cx);
                 if let Some(thumb_bounds) = layout.thumb_layout.thumb_bounds {
                     let minimap_thumb_color = match layout.thumb_layout.thumb_state {
-                        ScrollbarThumbState::Idle => cx.theme().colors().minimap_thumb_background,
+                        ScrollbarThumbState::Idle | ScrollbarThumbState::TrackHovered => {
+                            cx.theme().colors().minimap_thumb_background
+                        }
                         ScrollbarThumbState::Hovered => {
                             cx.theme().colors().minimap_thumb_hover_background
                         }
@@ -10338,6 +10538,7 @@ struct EditorScrollbars {
     pub vertical: Option<ScrollbarLayout>,
     pub horizontal: Option<ScrollbarLayout>,
     pub visible: bool,
+    pub opacity: f32,
 }
 
 impl EditorScrollbars {
@@ -10350,6 +10551,7 @@ impl EditorScrollbars {
         right_margin: Pixels,
         editor_width: Pixels,
         show_scrollbars: bool,
+        render_thumbs: bool,
         scrollbar_state: Option<&ActiveScrollbarState>,
         window: &mut Window,
     ) -> Self {
@@ -10394,7 +10596,7 @@ impl EditorScrollbars {
                         glyph_grid_cell.along(axis),
                         content_offset.along(axis),
                         scroll_position.along(axis),
-                        show_scrollbars,
+                        render_thumbs,
                         axis,
                     )
                     .with_thumb_state(
@@ -10407,6 +10609,7 @@ impl EditorScrollbars {
             vertical: create_scrollbar_layout(ScrollbarAxis::Vertical),
             horizontal: create_scrollbar_layout(ScrollbarAxis::Horizontal),
             visible: show_scrollbars,
+            opacity: if show_scrollbars { 1.0 } else { 0.0 },
         }
     }
 
@@ -10429,10 +10632,12 @@ impl EditorScrollbars {
 #[derive(Clone)]
 struct ScrollbarLayout {
     hitbox: Hitbox,
+    usable_track_range: Range<Pixels>,
     visible_range: Range<ScrollOffset>,
     text_unit_size: Pixels,
     thumb_bounds: Option<Bounds<Pixels>>,
     thumb_state: ScrollbarThumbState,
+    expansion: f32,
 }
 
 impl ScrollbarLayout {
@@ -10455,9 +10660,12 @@ impl ScrollbarLayout {
         // The length of the track available to the scrollbar thumb. We deliberately
         // exclude the content size here so that the thumb aligns with the content.
         let track_length = track_bounds.size.along(axis) - content_offset;
+        let usable_end = track_bounds.origin.along(axis) + track_bounds.size.along(axis);
+        let usable_start = (track_bounds.origin.along(axis) + content_offset).min(usable_end);
 
         Self::new_with_hitbox_and_track_length(
             scrollbar_track_hitbox,
+            usable_start..usable_end,
             track_length,
             viewport_size,
             scroll_range.into(),
@@ -10496,9 +10704,12 @@ impl ScrollbarLayout {
         let viewport_size = visible_lines * f64::from(minimap_line_height);
 
         let track_top_offset = -minimap_scroll_top * f64::from(minimap_line_height);
+        let usable_track_range =
+            minimap_track_hitbox.bounds.top()..minimap_track_hitbox.bounds.bottom();
 
         Self::new_with_hitbox_and_track_length(
             minimap_track_hitbox,
+            usable_track_range,
             Pixels::from(scroll_range),
             Pixels::from(viewport_size),
             scroll_range,
@@ -10512,6 +10723,7 @@ impl ScrollbarLayout {
 
     fn new_with_hitbox_and_track_length(
         scrollbar_track_hitbox: Hitbox,
+        usable_track_range: Range<Pixels>,
         track_length: Pixels,
         viewport_size: Pixels,
         scroll_range: f64,
@@ -10553,10 +10765,12 @@ impl ScrollbarLayout {
 
         ScrollbarLayout {
             hitbox: scrollbar_track_hitbox,
+            usable_track_range,
             visible_range,
             text_unit_size,
             thumb_bounds,
             thumb_state: Default::default(),
+            expansion: 0.0,
         }
     }
 
@@ -10605,8 +10819,14 @@ impl ScrollbarLayout {
             min: Pixels,
             max: Pixels,
         }
+        let right_inset = if cfg!(target_os = "macos") {
+            px(2.0)
+        } else {
+            Pixels::ZERO
+        };
+        let usable_width = (self.hitbox.size.width - Self::BORDER_WIDTH - right_inset).max(px(1.0));
         let (x_range, height_limit) = if let Some(column) = column {
-            let column_width = ((self.hitbox.size.width - Self::BORDER_WIDTH) / 3.0).floor();
+            let column_width = (usable_width / 3.0).floor().max(px(1.0));
             let start = Self::BORDER_WIDTH + (column as f32 * column_width);
             let end = start + column_width;
             (
@@ -10620,7 +10840,7 @@ impl ScrollbarLayout {
             (
                 Range {
                     start: Self::BORDER_WIDTH,
-                    end: self.hitbox.size.width,
+                    end: Self::BORDER_WIDTH + usable_width,
                 },
                 MinMax {
                     min: Self::LINE_MARKER_HEIGHT,
@@ -10664,9 +10884,14 @@ impl ScrollbarLayout {
                 point(x_range.start, pixel_range.start),
                 point(x_range.end, pixel_range.end),
             );
+            let marker_corners = if cfg!(target_os = "macos") {
+                Corners::all(px(1.0)).clamp_radii_for_quad_size(bounds.size)
+            } else {
+                Corners::default()
+            };
             quads.push(quad(
                 bounds,
-                Corners::default(),
+                marker_corners,
                 pixel_range.color,
                 Edges::default(),
                 Hsla::transparent_black(),

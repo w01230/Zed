@@ -49,8 +49,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use theme::ActiveTheme;
 use ui::{
-    Avatar, ButtonLike, ContextMenu, ContextMenuEntry, IconWithIndicator, Indicator, PopoverMenu,
-    PopoverMenuHandle, TintColor, Tooltip, prelude::*, utils::platform_title_bar_height,
+    Avatar, ButtonLike, ContextMenu, ContextMenuEntry, Divider, DividerColor, IconWithIndicator,
+    Indicator, PopoverMenu, PopoverMenuHandle, TintColor, Tooltip, prelude::*,
+    utils::platform_title_bar_height,
 };
 use update_version::UpdateVersion;
 use util::ResultExt;
@@ -97,7 +98,8 @@ pub fn init(cx: &mut App) {
         let Some(window) = window else {
             return;
         };
-        let window_tabs = cx.new(|_| SystemWindowTabs::new());
+        let weak_workspace = workspace.weak_handle();
+        let window_tabs = cx.new(|_| SystemWindowTabs::new().with_workspace(weak_workspace));
         workspace.set_window_tabs_item(AnyView::from(window_tabs), cx);
         apply_title_bar_visibility(workspace, window, cx);
 
@@ -180,6 +182,9 @@ fn apply_title_bar_visibility(
     cx: &mut Context<Workspace>,
 ) {
     let visible = TitleBarSettings::is_title_bar_visible(window, cx);
+    let not_fullscreen = !window.is_fullscreen() && !window.is_simple_fullscreen();
+    let keep_traffic_lights =
+        not_fullscreen && TitleBarSettings::keep_macos_traffic_lights_when_hidden(cx);
 
     if !visible {
         workspace.clear_titlebar_item(window, cx);
@@ -189,8 +194,282 @@ fn apply_title_bar_visibility(
         workspace.set_titlebar_item(AnyView::from(item), window, cx);
     }
 
+    let show_compact_traffic_lights = !visible && keep_traffic_lights;
+    workspace.set_show_macos_traffic_lights_without_title_bar(
+        show_compact_traffic_lights,
+        window,
+        cx,
+    );
+    if show_compact_traffic_lights {
+        if workspace.traffic_light_accessory_item().is_none() {
+            let accessory = cx.new(|cx| TrafficLightGitStatus::new(workspace, cx));
+            workspace.set_traffic_light_accessory_item(Some(AnyView::from(accessory)), window, cx);
+        }
+    } else if workspace.traffic_light_accessory_item().is_some() {
+        workspace.set_traffic_light_accessory_item(None, window, cx);
+    }
+
     #[cfg(target_os = "macos")]
-    window.set_native_titlebar_visibility(visible);
+    {
+        window.set_native_titlebar_visibility(visible || keep_traffic_lights);
+        if visible {
+            let height = platform_title_bar_height(window);
+            window.set_traffic_light_position(
+                ui::utils::traffic_light_position_for_title_bar_height(height),
+            );
+        } else if keep_traffic_lights {
+            let bar_height = ui::Tab::container_height(cx);
+            window.set_traffic_light_position(
+                ui::utils::traffic_light_position_for_compact_bar_height(bar_height),
+            );
+        }
+    }
+}
+
+struct TrafficLightGitStatus {
+    workspace: WeakEntity<Workspace>,
+    project: Entity<Project>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl TrafficLightGitStatus {
+    fn new(workspace: &Workspace, cx: &mut Context<Self>) -> Self {
+        let project = workspace.project().clone();
+        let git_store = project.read(cx).git_store().clone();
+        let subscriptions = vec![
+            cx.subscribe(&git_store, |this, _, event, cx| match event {
+                GitStoreEvent::ActiveRepositoryChanged(_)
+                | GitStoreEvent::RepositoryAdded
+                | GitStoreEvent::RepositoryRemoved(_) => {
+                    cx.notify();
+                }
+                GitStoreEvent::RepositoryUpdated(repo_id, _, is_active) => {
+                    if *is_active
+                        || this
+                            .active_repository(cx)
+                            .is_some_and(|repo| repo.read(cx).id == *repo_id)
+                    {
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            }),
+            cx.observe(&project, |_, _, cx| cx.notify()),
+            cx.observe_global::<SettingsStore>(|_, cx| cx.notify()),
+        ];
+
+        Self {
+            workspace: workspace.weak_handle(),
+            project,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    fn active_repository(&self, cx: &App) -> Option<Entity<project::git_store::Repository>> {
+        let project = self.project.read(cx);
+        if let Some(repo) = project.active_repository(cx) {
+            return Some(repo);
+        }
+        let worktree = project.visible_worktrees(cx).next()?;
+        let path_style = worktree.read(cx).path_style();
+        let worktree_path = worktree.read(cx).abs_path();
+        project
+            .git_store()
+            .read(cx)
+            .repositories()
+            .values()
+            .filter(|repo| {
+                let repo_path = &repo.read(cx).work_directory_abs_path;
+                worktree_path == *repo_path
+                    || path_style.starts_with(&worktree_path, repo_path.as_ref())
+            })
+            .max_by_key(|repo| repo.read(cx).work_directory_abs_path.as_os_str().len())
+            .cloned()
+    }
+}
+
+impl Render for TrafficLightGitStatus {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !ProjectSettings::get_global(cx).git.enabled.status
+            || !TitleBarSettings::get_global(cx).show_branch_name
+        {
+            return gpui::Empty.into_any_element();
+        }
+        let Some(repository) = self.active_repository(cx) else {
+            return gpui::Empty.into_any_element();
+        };
+
+        let (
+            full_branch_name,
+            display_branch_name,
+            is_detached_head,
+            branch_icon,
+            branch_icon_color,
+            changed_count,
+            upstream_status,
+        ) = {
+            let repo = repository.read(cx);
+            let is_detached_head = repo.branch.is_none();
+            let full_branch_name = repo
+                .branch
+                .as_ref()
+                .map(|branch| branch.name().to_string())
+                .or_else(|| {
+                    repo.head_commit.as_ref().map(|commit| {
+                        commit
+                            .sha
+                            .chars()
+                            .take(MAX_SHORT_SHA_LENGTH)
+                            .collect::<String>()
+                    })
+                });
+            let Some(full_branch_name) = full_branch_name else {
+                return gpui::Empty.into_any_element();
+            };
+
+            let display_branch_name =
+                util::truncate_and_trailoff(&full_branch_name, MAX_BRANCH_NAME_LENGTH);
+            let status = repo.status_summary();
+            let tracked = status.index + status.worktree;
+            let changed_count = status.count;
+            let (branch_icon, branch_icon_color) = if status.conflict > 0 {
+                (IconName::Warning, Color::VersionControlConflict)
+            } else if tracked.modified > 0 {
+                (IconName::SquareDot, Color::VersionControlModified)
+            } else if tracked.added > 0 || status.untracked > 0 {
+                (IconName::SquarePlus, Color::VersionControlAdded)
+            } else if tracked.deleted > 0 {
+                (IconName::SquareMinus, Color::VersionControlDeleted)
+            } else {
+                (IconName::GitBranch, Color::Muted)
+            };
+            let upstream_status = repo
+                .branch
+                .as_ref()
+                .and_then(|branch| branch.upstream.as_ref())
+                .and_then(|upstream| upstream.tracking.status());
+
+            (
+                full_branch_name,
+                display_branch_name,
+                is_detached_head,
+                branch_icon,
+                branch_icon_color,
+                changed_count,
+                upstream_status,
+            )
+        };
+
+        let ahead = upstream_status.map_or(0, |s| s.ahead);
+        let behind = upstream_status.map_or(0, |s| s.behind);
+        let sync_label = match (ahead, behind) {
+            (0, 0) => None,
+            (a, 0) => Some(format!("↑{a}")),
+            (0, b) => Some(format!("↓{b}")),
+            (a, b) => Some(format!("↑{a} ↓{b}")),
+        };
+        let changes_label = (changed_count > 0).then(|| format!("•{changed_count}"));
+
+        let workspace = self.workspace.clone();
+        let tooltip_branch = full_branch_name.clone();
+        let tooltip_meta = {
+            let mut parts = vec![if is_detached_head {
+                format!("Detached HEAD: {tooltip_branch}")
+            } else {
+                format!("Branch: {tooltip_branch}")
+            }];
+            if changed_count > 0 {
+                parts.push(format!("{changed_count} changed"));
+            }
+            if ahead > 0 {
+                parts.push(format!("{ahead} ahead"));
+            }
+            if behind > 0 {
+                parts.push(format!("{behind} behind"));
+            }
+            parts.join(" · ")
+        };
+
+        let trigger = ButtonLike::new("traffic_light_git_branch")
+            .selected_style(ButtonStyle::Tinted(TintColor::Accent))
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        div().flex_none().child(
+                            Icon::new(branch_icon)
+                                .size(IconSize::XSmall)
+                                .color(branch_icon_color),
+                        ),
+                    )
+                    .child(
+                        div().min_w_0().max_w(px(96.)).child(
+                            Label::new(display_branch_name)
+                                .size(LabelSize::Small)
+                                .color(Color::Muted)
+                                .truncate(),
+                        ),
+                    )
+                    .when_some(changes_label, |this, label| {
+                        this.child(
+                            div().flex_none().child(
+                                Label::new(label)
+                                    .size(LabelSize::XSmall)
+                                    .color(branch_icon_color),
+                            ),
+                        )
+                    })
+                    .when_some(sync_label, |this, label| {
+                        this.child(
+                            div().flex_none().child(
+                                Label::new(label)
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted),
+                            ),
+                        )
+                    }),
+            );
+
+        let branch_picker = PopoverMenu::new("traffic-light-branch-menu")
+            .menu(move |window, cx| {
+                git_ui_core::build_branch_picker(
+                    workspace.clone(),
+                    Some(repository.clone()),
+                    window,
+                    cx,
+                )
+            })
+            .trigger_with_tooltip(trigger, move |_window, cx| {
+                Tooltip::with_meta(
+                    "Branch & Stash",
+                    Some(&zed_actions::git::Branch),
+                    tooltip_meta.clone(),
+                    cx,
+                )
+            })
+            .anchor(Anchor::TopLeft);
+
+        h_flex()
+            .debug_selector(|| "traffic-light-git-status".into())
+            .h_full()
+            .min_w_0()
+            .items_center()
+            .gap_1()
+            .pr_1p5()
+            .child(Divider::vertical().color(DividerColor::Border))
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(branch_picker),
+            )
+            .into_any_element()
+    }
 }
 
 /// Hides or shows the panel layout actions in the command palette based on
@@ -1483,7 +1762,13 @@ mod tests {
     #[gpui::test]
     async fn test_title_bar_visibility(cx: &mut TestAppContext) {
         let (workspace, cx) = init_test(TitleBarVisibility::Never, cx).await;
+        assert_eq!(chrome(&workspace, cx), Chrome::HIDDEN_KEEP_TRAFFIC_LIGHTS);
+
+        set_show_traffic_lights(Some(false), cx);
         assert_eq!(chrome(&workspace, cx), Chrome::HIDDEN);
+
+        set_show_traffic_lights(Some(true), cx);
+        assert_eq!(chrome(&workspace, cx), Chrome::HIDDEN_KEEP_TRAFFIC_LIGHTS);
 
         set_visibility(Some(TitleBarVisibility::Always), cx);
         assert_eq!(chrome(&workspace, cx), Chrome::SHOWN);
@@ -1517,7 +1802,7 @@ mod tests {
 
         toggle_fullscreen(&workspace, cx);
         set_visibility(Some(TitleBarVisibility::Never), cx);
-        assert_eq!(chrome(&workspace, cx), Chrome::HIDDEN);
+        assert_eq!(chrome(&workspace, cx), Chrome::HIDDEN_KEEP_TRAFFIC_LIGHTS);
 
         set_visibility(None, cx);
         assert_eq!(chrome(&workspace, cx), Chrome::SHOWN);
@@ -1544,16 +1829,119 @@ mod tests {
             cx.notify();
         });
         cx.run_until_parked();
-        assert_eq!(chrome(&workspace, cx), Chrome::HIDDEN);
+        assert_eq!(chrome(&workspace, cx), Chrome::HIDDEN_KEEP_TRAFFIC_LIGHTS);
         assert!(window_tabs_mounted(cx));
+        #[cfg(target_os = "macos")]
+        assert!(
+            cx.debug_bounds("system-window-tabs-traffic-light-spacer")
+                .is_some_and(|bounds| bounds.size.width > px(0.))
+        );
 
         set_visibility(Some(TitleBarVisibility::HideInFullScreen), cx);
         assert_eq!(chrome(&workspace, cx), Chrome::SHOWN);
         assert!(window_tabs_mounted(cx));
+        assert!(
+            cx.debug_bounds("system-window-tabs-traffic-light-spacer")
+                .is_none()
+        );
 
         toggle_fullscreen(&workspace, cx);
         assert_eq!(chrome(&workspace, cx), Chrome::HIDDEN);
         assert!(window_tabs_mounted(cx));
+        assert!(
+            cx.debug_bounds("system-window-tabs-traffic-light-spacer")
+                .is_none()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    async fn test_macos_traffic_light_layout_when_title_bar_hidden(cx: &mut TestAppContext) {
+        use workspace::{
+            TopLeftTrafficLightOwner,
+            dock::{DockPosition, test::TestPanel},
+            item::test::TestItem,
+        };
+
+        let (workspace, cx) = init_test(TitleBarVisibility::Never, cx).await;
+        cx.run_until_parked();
+
+        // Empty pane falls back to compact top bar.
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert_eq!(
+                workspace.top_left_traffic_light_owner(window, cx),
+                TopLeftTrafficLightOwner::FallbackTopBar
+            );
+        });
+        assert!(
+            cx.debug_bounds("traffic-light-top-bar")
+                .is_some_and(|bounds| bounds.size.height > px(0.))
+        );
+        assert!(cx.debug_bounds("pane-traffic-light-spacer").is_none());
+
+        // Adding a tab hands ownership to the top-left pane's tab bar.
+        let active_pane = workspace.update_in(cx, |workspace, window, cx| {
+            let item = cx.new(TestItem::new);
+            workspace.add_item_to_active_pane(Box::new(item), None, false, window, cx);
+            workspace.active_pane().clone()
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert_eq!(
+                workspace.top_left_traffic_light_owner(window, cx),
+                TopLeftTrafficLightOwner::TopLeftPane(active_pane.clone())
+            );
+        });
+        assert!(cx.debug_bounds("traffic-light-top-bar").is_none());
+        assert!(
+            cx.debug_bounds("pane-traffic-light-spacer")
+                .is_some_and(|bounds| bounds.size.width > px(0.))
+        );
+
+        // Opening a left dock panel hands ownership to the left dock header.
+        workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| TestPanel::new(DockPosition::Left, 200, cx));
+            workspace.add_panel(panel, window, cx);
+            workspace.toggle_dock(DockPosition::Left, window, cx);
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert_eq!(
+                workspace.top_left_traffic_light_owner(window, cx),
+                TopLeftTrafficLightOwner::LeftDock
+            );
+        });
+        assert!(
+            cx.debug_bounds("left-dock-traffic-light-header")
+                .is_some_and(|bounds| bounds.size.height > px(0.))
+        );
+        assert!(cx.debug_bounds("pane-traffic-light-spacer").is_none());
+
+        // Closing the left dock returns ownership to the top-left pane.
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_dock(DockPosition::Left, window, cx);
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert_eq!(
+                workspace.top_left_traffic_light_owner(window, cx),
+                TopLeftTrafficLightOwner::TopLeftPane(active_pane.clone())
+            );
+        });
+        assert!(cx.debug_bounds("left-dock-traffic-light-header").is_none());
+        assert!(cx.debug_bounds("pane-traffic-light-spacer").is_some());
+
+        // Opting out via `show_traffic_lights: false` removes all traffic light chrome.
+        set_show_traffic_lights(Some(false), cx);
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert_eq!(
+                workspace.top_left_traffic_light_owner(window, cx),
+                TopLeftTrafficLightOwner::None
+            );
+        });
+        assert!(cx.debug_bounds("pane-traffic-light-spacer").is_none());
+        assert!(cx.debug_bounds("traffic-light-top-bar").is_none());
     }
 
     #[derive(Debug, PartialEq)]
@@ -1576,6 +1964,15 @@ mod tests {
                 left: false,
                 right: !cfg!(target_os = "macos"),
             },
+        };
+        const HIDDEN_KEEP_TRAFFIC_LIGHTS: Self = Self {
+            title_bar: false,
+            left_sidebar: SidebarWindowControls {
+                traffic_lights: cfg!(target_os = "macos"),
+                left: false,
+                right: false,
+            },
+            right_sidebar: NO_WINDOW_CONTROLS,
         };
         const HIDDEN: Self = Self {
             title_bar: false,
@@ -1675,6 +2072,18 @@ mod tests {
         cx.update_global::<SettingsStore, _>(|store, cx| {
             store.update_user_settings(cx, |settings| {
                 settings.title_bar.get_or_insert_default().show = visibility;
+            });
+        });
+        cx.run_until_parked();
+    }
+
+    fn set_show_traffic_lights(show: Option<bool>, cx: &mut VisualTestContext) {
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings
+                    .title_bar
+                    .get_or_insert_default()
+                    .show_traffic_lights = show;
             });
         });
         cx.run_until_parked();

@@ -4,6 +4,7 @@ use settings::{RegisterSetting, Settings, SettingsContent, TitleBarVisibility};
 #[derive(Copy, Clone, Debug, RegisterSetting)]
 pub struct TitleBarSettings {
     pub show: TitleBarVisibility,
+    pub show_traffic_lights: bool,
     pub show_branch_status_icon: bool,
     pub show_onboarding_banner: bool,
     pub show_user_picture: bool,
@@ -27,6 +28,10 @@ impl TitleBarSettings {
             }
         }
     }
+
+    pub fn keep_macos_traffic_lights_when_hidden(cx: &App) -> bool {
+        cfg!(target_os = "macos") && Self::get_global(cx).show_traffic_lights
+    }
 }
 
 impl Settings for TitleBarSettings {
@@ -34,6 +39,7 @@ impl Settings for TitleBarSettings {
         let content = s.title_bar.clone().unwrap();
         TitleBarSettings {
             show: content.show.unwrap(),
+            show_traffic_lights: content.show_traffic_lights.unwrap_or(true),
             show_branch_status_icon: content.show_branch_status_icon.unwrap(),
             show_onboarding_banner: content.show_onboarding_banner.unwrap(),
             show_user_picture: content.show_user_picture.unwrap(),
