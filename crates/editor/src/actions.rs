@@ -730,6 +730,8 @@ actions!(
         NextPeekResult,
         /// Navigates to the previous result in the active peek widget.
         PrevPeekResult,
+        /// Opens the currently selected target in the active peek widget in the main editor.
+        OpenPeekTarget,
         /// Peeks the definition of the symbol at cursor inline.
         PeekDefinition,
         /// Peeks all references to the symbol at cursor inline.

@@ -1,20 +1,21 @@
 use editor::{Bias, Editor, SelectionEffects, scroll::Autoscroll, styled_runs_for_code_label};
 use fuzzy::{StringMatch, StringMatchCandidate};
 use gpui::{
-    App, Context, DismissEvent, Entity, HighlightStyle, ParentElement, StyledText, Task, TaskExt,
-    TextStyle, WeakEntity, Window, relative,
+    App, Context, DismissEvent, Entity, HighlightStyle, Hsla, ParentElement, StyledText, Task,
+    TaskExt, TextStyle, WeakEntity, Window, hsla, relative,
 };
+use language::SymbolKind;
 use ordered_float::OrderedFloat;
 use picker::{Picker, PickerDelegate, PreviewUpdate};
 use project::{Project, Symbol, lsp_store::SymbolLocation};
 use settings::Settings;
 use std::{cmp::Reverse, sync::Arc};
-use theme::ActiveTheme;
+use theme::{ActiveTheme, Appearance};
 use theme_settings::ThemeSettings;
 use util::ResultExt;
 use workspace::{
     Workspace,
-    ui::{LabelLike, ListItem, ListItemSpacing, prelude::*},
+    ui::{LabelLike, ListItem, ListItemSpacing, prelude::*, rems_from_px},
 };
 
 pub fn init(cx: &mut App) {
@@ -308,30 +309,127 @@ impl PickerDelegate for ProjectSymbolsDelegate {
 
         let highlights = gpui::combine_highlights(custom_highlights, syntax_runs);
 
+        let (icon_name, icon_color) = symbol_icon_and_color(symbol.kind, cx);
+        let container_name = symbol
+            .container_name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .map(ToOwned::to_owned);
+
         Some(
             ListItem::new(ix)
                 .inset(true)
                 .spacing(ListItemSpacing::Sparse)
                 .toggle_state(selected)
                 .child(
-                    v_flex()
-                        .child(
-                            LabelLike::new().child(
-                                StyledText::new(&label)
-                                    .with_default_highlights(&text_style, highlights),
-                            ),
-                        )
+                    h_flex()
+                        .min_w_0()
+                        .flex_1()
+                        .items_start()
+                        .gap(px(8.))
                         .child(
                             h_flex()
-                                .child(Label::new(path).size(LabelSize::Small).color(Color::Muted))
+                                .size(px(16.))
+                                .mt(px(2.))
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
                                 .child(
-                                    Label::new(format!(":{}", line_number))
-                                        .size(LabelSize::Small)
-                                        .color(Color::Placeholder),
+                                    Icon::new(icon_name)
+                                        .size(IconSize::Custom(rems_from_px(14_f32)))
+                                        .color(Color::Custom(icon_color)),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .min_w_0()
+                                .flex_1()
+                                .child(
+                                    h_flex()
+                                        .min_w_0()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            LabelLike::new().child(
+                                                StyledText::new(&label).with_default_highlights(
+                                                    &text_style,
+                                                    highlights,
+                                                ),
+                                            ),
+                                        )
+                                        .when_some(container_name, |row, container| {
+                                            row.child(
+                                                Label::new(container)
+                                                    .size(LabelSize::Small)
+                                                    .color(Color::Muted)
+                                                    .alpha(0.65)
+                                                    .single_line()
+                                                    .truncate(),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    h_flex()
+                                        .child(
+                                            Label::new(path)
+                                                .size(LabelSize::Small)
+                                                .color(Color::Muted),
+                                        )
+                                        .child(
+                                            Label::new(format!(":{}", line_number))
+                                                .size(LabelSize::Small)
+                                                .color(Color::Placeholder),
+                                        ),
                                 ),
                         ),
                 ),
         )
+    }
+}
+
+fn symbol_icon_and_color(kind: SymbolKind, cx: &App) -> (IconName, Hsla) {
+    let colors = cx.theme().colors();
+    let is_light = cx.theme().appearance() == Appearance::Light;
+
+    let purple = if is_light {
+        hsla(274. / 360., 0.52, 0.37, 1.0)
+    } else {
+        hsla(274. / 360., 0.53, 0.67, 1.0)
+    };
+    let amber = if is_light {
+        hsla(35. / 360., 1.0, 0.42, 1.0)
+    } else {
+        hsla(35. / 360., 0.85, 0.55, 1.0)
+    };
+    let blue = if is_light {
+        hsla(204. / 360., 1.0, 0.40, 1.0)
+    } else {
+        hsla(208. / 360., 1.0, 0.73, 1.0)
+    };
+    let neutral = colors.text_muted;
+
+    match kind {
+        SymbolKind::Method => (IconName::SymbolMethod, purple),
+        SymbolKind::Function | SymbolKind::Constructor => (IconName::SymbolFunction, purple),
+        SymbolKind::Class | SymbolKind::TypeParameter => (IconName::SymbolClass, amber),
+        SymbolKind::Object => (IconName::SymbolModule, amber),
+        SymbolKind::Struct => (IconName::SymbolStruct, amber),
+        SymbolKind::Interface => (IconName::SymbolInterface, blue),
+        SymbolKind::Enum => (IconName::SymbolEnum, amber),
+        SymbolKind::EnumMember => (IconName::SymbolEnumMember, blue),
+        SymbolKind::Field => (IconName::SymbolField, blue),
+        SymbolKind::Property => (IconName::SymbolProperty, neutral),
+        SymbolKind::Variable | SymbolKind::Array => (IconName::SymbolVariable, blue),
+        SymbolKind::Constant | SymbolKind::Number | SymbolKind::Boolean => {
+            (IconName::SymbolConstant, neutral)
+        }
+        SymbolKind::Module | SymbolKind::Namespace | SymbolKind::Package | SymbolKind::File => {
+            (IconName::SymbolModule, neutral)
+        }
+        SymbolKind::Operator | SymbolKind::Event => (IconName::SymbolOperator, amber),
+        SymbolKind::String | SymbolKind::Key | SymbolKind::Null => {
+            (IconName::SymbolKeyword, neutral)
+        }
     }
 }
 

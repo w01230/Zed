@@ -2,8 +2,8 @@ use crate::{
     Copy, CopyAndTrim, CopyPermalinkToLine, Cut, DisplayPoint, DisplaySnapshot, Editor,
     EvaluateSelectedText, FindAllReferences, GoToDeclaration, GoToDefinition, GoToImplementation,
     GoToTypeDefinition, Paste, PeekDefinition, PeekReferences, PeekTypeDefinition, Rename,
-    RevealInFileManager, RunToCursor, SelectMode, SelectionEffects, SelectionExt, ToDisplayPoint,
-    ToggleCodeActions,
+    RevealInFileManager, RunToCursor, SelectMode, SelectionEffects, SelectionExt,
+    SwitchSourceHeader, ToDisplayPoint, ToggleCodeActions,
     actions::{Format, FormatSelections},
     selections_collection::SelectionsCollection,
 };
@@ -226,6 +226,18 @@ pub fn deploy_context_menu(
             cx,
         );
 
+        let is_c_or_cpp = editor
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .and_then(|buffer| buffer.read(cx).language())
+            .is_some_and(|language| {
+                matches!(
+                    language.name().as_ref(),
+                    "C" | "C++" | "Objective-C" | "Objective-C++"
+                )
+            });
+
         let is_markdown = editor
             .buffer()
             .read(cx)
@@ -274,6 +286,9 @@ pub fn deploy_context_menu(
                     Box::new(FindAllReferences::default()),
                 )
                 .action("Peek References", Box::new(PeekReferences))
+                .when(is_c_or_cpp, |builder| {
+                    builder.action("Switch Header / Source", Box::new(SwitchSourceHeader))
+                })
                 .action(
                     "Show Incoming Calls",
                     Box::new(zed_actions::ShowIncomingCalls),

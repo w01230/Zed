@@ -1126,5 +1126,6 @@ mod tests {
             dark.styles.colors.editor_background,
             parse_color("#191919ff")
         );
+        assert_eq!(dark.styles.accents.0.len(), 6);
     }
 }

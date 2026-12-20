@@ -647,6 +647,14 @@
       "escape": "editor::ClosePeek",
       "f4": "editor::NextPeekResult",
       "shift-f4": "editor::PrevPeekResult",
+      "cmd-enter": "editor::OpenPeekTarget",
+    },
+  },
+  {
+    "context": "Editor && (extension == c || extension == h || extension == cc || extension == cpp || extension == cxx || extension == hh || extension == hpp || extension == hxx || extension == inl || extension == m || extension == mm)",
+    "use_key_equivalents": true,
+    "bindings": {
+      "alt-o": "editor::SwitchSourceHeader",
     },
   },
   {

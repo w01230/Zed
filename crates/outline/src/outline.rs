@@ -2,17 +2,18 @@ use std::ops::Range;
 use std::{cmp, sync::Arc};
 
 use editor::scroll::ScrollOffset;
-use editor::{Anchor, AnchorRangeExt, Editor, scroll::Autoscroll};
+use editor::{Anchor, AnchorRangeExt, Editor, ToPoint as _, scroll::Autoscroll};
 use editor::{MultiBufferOffset, RowHighlightOptions, SelectionEffects};
 use fuzzy_nucleo::StringMatch;
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, HighlightStyle,
-    ParentElement, Point, Rems, Render, Styled, StyledText, Task, WeakEntity, Window, div, rems,
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, HighlightStyle, Hsla,
+    ParentElement, Point, Rems, Render, Styled, StyledText, Task, WeakEntity, Window, div, hsla,
+    rems,
 };
-use language::{OffsetRangeExt, Outline, OutlineItem, OutlineSearchEntry};
+use language::{OffsetRangeExt, Outline, OutlineItem, OutlineSearchEntry, SymbolKind};
 use picker::{MatchLocation, Picker, PickerDelegate, PreviewUpdate};
-use theme::ActiveTheme;
-use ui::{ListItem, ListItemSpacing, prelude::*, utils::buffer_text_style};
+use theme::{ActiveTheme, Appearance};
+use ui::{ListItem, ListItemSpacing, prelude::*, rems_from_px, utils::buffer_text_style};
 use workspace::{DismissDecision, ModalView};
 
 pub fn init(cx: &mut App) {
@@ -447,19 +448,152 @@ impl PickerDelegate for OutlineViewDelegate {
         let entry = self.matches.get(ix)?;
         let outline_item = self.outline.items.get(entry.candidate_id())?;
         let ranges = entry.as_match().into_iter().flat_map(|m| m.ranges());
+        let inferred_kind = outline_item
+            .kind
+            .or_else(|| infer_symbol_kind_from_text(&outline_item.text));
+        let (icon_name, icon_color) = symbol_icon_and_color(inferred_kind, cx);
+        let line_number = {
+            let buffer_snapshot = self.active_editor.read(cx).buffer().read(cx).snapshot(cx);
+            outline_item.range.start.to_point(&buffer_snapshot).row + 1
+        };
 
         Some(
             ListItem::new(ix)
                 .inset(true)
                 .spacing(ListItemSpacing::Sparse)
                 .toggle_state(selected)
+                .end_slot(
+                    Label::new(format!(":{line_number}"))
+                        .size(LabelSize::XSmall)
+                        .color(Color::Placeholder),
+                )
                 .child(
-                    div()
-                        .text_ui(cx)
-                        .pl(rems(outline_item.depth as f32))
-                        .child(render_item(outline_item, ranges, cx)),
+                    h_flex()
+                        .min_w_0()
+                        .flex_1()
+                        .items_center()
+                        .gap(px(6.))
+                        .pl(rems(outline_item.depth as f32 * 0.75))
+                        .child(
+                            h_flex()
+                                .size(px(16.))
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    Icon::new(icon_name)
+                                        .size(IconSize::Custom(rems_from_px(14_f32)))
+                                        .color(Color::Custom(icon_color)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .when(outline_item.deprecated, |this| this.line_through())
+                                .child(render_item(outline_item, ranges, cx)),
+                        )
+                        .when_some(outline_item.detail.clone(), |row, detail| {
+                            row.child(
+                                div().min_w_0().flex_1().overflow_hidden().child(
+                                    Label::new(detail)
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted)
+                                        .alpha(0.65)
+                                        .single_line()
+                                        .truncate(),
+                                ),
+                            )
+                        }),
                 ),
         )
+    }
+}
+
+fn infer_symbol_kind_from_text(text: &str) -> Option<SymbolKind> {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("fn ")
+        || trimmed.starts_with("pub fn ")
+        || trimmed.starts_with("async fn ")
+        || trimmed.starts_with("def ")
+        || trimmed.starts_with("function ")
+    {
+        Some(SymbolKind::Function)
+    } else if trimmed.starts_with("struct ") || trimmed.starts_with("pub struct ") {
+        Some(SymbolKind::Struct)
+    } else if trimmed.starts_with("enum ") || trimmed.starts_with("pub enum ") {
+        Some(SymbolKind::Enum)
+    } else if trimmed.starts_with("trait ")
+        || trimmed.starts_with("pub trait ")
+        || trimmed.starts_with("interface ")
+    {
+        Some(SymbolKind::Interface)
+    } else if trimmed.starts_with("class ") || trimmed.starts_with("impl ") {
+        Some(SymbolKind::Class)
+    } else if trimmed.starts_with("mod ")
+        || trimmed.starts_with("pub mod ")
+        || trimmed.starts_with("namespace ")
+    {
+        Some(SymbolKind::Module)
+    } else if trimmed.starts_with("const ")
+        || trimmed.starts_with("pub const ")
+        || trimmed.starts_with("#define ")
+    {
+        Some(SymbolKind::Constant)
+    } else if trimmed.starts_with("type ")
+        || trimmed.starts_with("pub type ")
+        || trimmed.starts_with("typedef ")
+    {
+        Some(SymbolKind::Class)
+    } else {
+        None
+    }
+}
+
+pub fn symbol_icon_and_color(kind: Option<SymbolKind>, cx: &App) -> (IconName, Hsla) {
+    let colors = cx.theme().colors();
+    let is_light = cx.theme().appearance() == Appearance::Light;
+
+    let purple = if is_light {
+        hsla(274. / 360., 0.52, 0.37, 1.0)
+    } else {
+        hsla(274. / 360., 0.53, 0.67, 1.0)
+    };
+    let amber = if is_light {
+        hsla(35. / 360., 1.0, 0.42, 1.0)
+    } else {
+        hsla(35. / 360., 0.85, 0.55, 1.0)
+    };
+    let blue = if is_light {
+        hsla(204. / 360., 1.0, 0.40, 1.0)
+    } else {
+        hsla(208. / 360., 1.0, 0.73, 1.0)
+    };
+    let neutral = colors.text_muted;
+
+    match kind {
+        Some(SymbolKind::Method) => (IconName::SymbolMethod, purple),
+        Some(SymbolKind::Function | SymbolKind::Constructor) => (IconName::SymbolFunction, purple),
+        Some(SymbolKind::Class | SymbolKind::TypeParameter) => (IconName::SymbolClass, amber),
+        Some(SymbolKind::Object) => (IconName::SymbolModule, amber),
+        Some(SymbolKind::Struct) => (IconName::SymbolStruct, amber),
+        Some(SymbolKind::Interface) => (IconName::SymbolInterface, blue),
+        Some(SymbolKind::Enum) => (IconName::SymbolEnum, amber),
+        Some(SymbolKind::EnumMember) => (IconName::SymbolEnumMember, blue),
+        Some(SymbolKind::Field) => (IconName::SymbolField, blue),
+        Some(SymbolKind::Property) => (IconName::SymbolProperty, neutral),
+        Some(SymbolKind::Variable | SymbolKind::Array) => (IconName::SymbolVariable, blue),
+        Some(SymbolKind::Constant | SymbolKind::Number | SymbolKind::Boolean) => {
+            (IconName::SymbolConstant, neutral)
+        }
+        Some(SymbolKind::Module | SymbolKind::Namespace | SymbolKind::Package | SymbolKind::File) => {
+            (IconName::SymbolModule, neutral)
+        }
+        Some(SymbolKind::Operator | SymbolKind::Event) => (IconName::SymbolOperator, amber),
+        Some(SymbolKind::String | SymbolKind::Key | SymbolKind::Null) => {
+            (IconName::SymbolKeyword, neutral)
+        }
+        None => (IconName::Code, neutral),
     }
 }
 

@@ -3,12 +3,13 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Result;
-use collections::HashSet;
+use collections::{HashMap, HashSet};
 use file_icons::FileIcons;
 use gpui::{
-    App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    KeyContext, MouseButton, MouseDownEvent, ParentElement, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Task, WeakEntity, Window, div, px,
+    App, AppContext as _, Context, Entity, FocusHandle, Focusable, HighlightStyle,
+    InteractiveElement, IntoElement, KeyContext, MouseButton, MouseDownEvent, ParentElement,
+    Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Task, WeakEntity,
+    Window, div, px,
 };
 use language::Buffer;
 use multi_buffer::{Anchor, MultiBufferOffset, MultiBufferSnapshot, ToPoint};
@@ -23,15 +24,16 @@ use ui::{
 use workspace::{PreviewTabsSettings, Workspace};
 
 use crate::{
-    Cancel, ClosePeek, CustomBlockId, Editor, EditorEvent, GotoDefinitionKind, NextPeekResult,
-    PeekDefinition, PeekReferences, PeekTypeDefinition, PrevPeekResult, RowHighlightOptions,
-    SelectMode, SelectionEffects,
+    Cancel, ClosePeek, CustomBlockId, Editor, EditorEvent, GotoDefinitionKind, HighlightKey,
+    NextPeekResult, OpenPeekTarget, PeekDefinition, PeekReferences, PeekTypeDefinition,
+    PrevPeekResult, RowHighlightOptions, SelectMode, SelectionEffects,
     display_map::{BlockContext, BlockPlacement, BlockProperties, BlockStyle, RenderBlock},
     hover_links,
     scroll::Autoscroll,
 };
 
 const PEEK_BLOCK_HEIGHT_LINES: u32 = 13;
+const PEEK_BLOCK_EXPANDED_HEIGHT_LINES: u32 = 22;
 const PEEK_SIDEBAR_WIDTH: f32 = 240.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +75,7 @@ pub(crate) struct PeekView {
     kind: PeekKind,
     targets: Vec<PeekTarget>,
     selected_index: usize,
+    expanded: bool,
     focus_handle: FocusHandle,
     preview_editor: Entity<Editor>,
     parent_editor: WeakEntity<Editor>,
@@ -99,6 +102,7 @@ impl PeekView {
             kind,
             targets,
             selected_index: 0,
+            expanded: false,
             focus_handle,
             preview_editor,
             parent_editor,
@@ -106,6 +110,21 @@ impl PeekView {
             workspace,
             list_scroll_handle: ScrollHandle::new(),
         }
+    }
+
+    fn toggle_expanded(&mut self, cx: &mut Context<Self>) {
+        self.expanded = !self.expanded;
+        let height = if self.expanded {
+            PEEK_BLOCK_EXPANDED_HEIGHT_LINES
+        } else {
+            PEEK_BLOCK_HEIGHT_LINES
+        };
+        if let Some(parent) = self.parent_editor.upgrade() {
+            parent.update(cx, |editor, cx| {
+                editor.resize_peek_block(height, cx);
+            });
+        }
+        cx.notify();
     }
 
     fn preview_focus_handle(&self, cx: &App) -> FocusHandle {
@@ -281,6 +300,9 @@ impl Render for PeekView {
             .on_action(cx.listener(|this, _: &PrevPeekResult, window, cx| {
                 this.select_prev(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &OpenPeekTarget, window, cx| {
+                this.open_selected_in_editor(window, cx);
+            }))
             .child(
                 h_flex()
                     .id("peek-header")
@@ -386,10 +408,30 @@ impl Render for PeekView {
                                     )
                             })
                             .child(
+                                IconButton::new(
+                                    "peek-toggle-height",
+                                    if self.expanded {
+                                        IconName::FoldVertical
+                                    } else {
+                                        IconName::ExpandVertical
+                                    },
+                                )
+                                .shape(IconButtonShape::Square)
+                                .icon_size(IconSize::XSmall)
+                                .tooltip(Tooltip::text(if self.expanded {
+                                    "Compact Peek Height"
+                                } else {
+                                    "Expand Peek Height"
+                                }))
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.toggle_expanded(cx);
+                                })),
+                            )
+                            .child(
                                 IconButton::new("peek-open-editor", IconName::ArrowUpRight)
                                     .shape(IconButtonShape::Square)
                                     .icon_size(IconSize::XSmall)
-                                    .tooltip(Tooltip::text("Open in Editor"))
+                                    .tooltip(Tooltip::text("Open in Editor (Cmd+Enter)"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_selected_in_editor(window, cx);
                                     })),
@@ -560,6 +602,21 @@ fn focus_preview_target(
             cx,
         );
 
+        let token_ranges = if start != end {
+            vec![start..end]
+        } else {
+            Vec::new()
+        };
+        editor.highlight_text(
+            HighlightKey::DocumentHighlightRead,
+            token_ranges,
+            HighlightStyle {
+                background_color: Some(cx.theme().colors().search_match_background),
+                ..Default::default()
+            },
+            cx,
+        );
+
         editor.change_selections(
             SelectionEffects::scroll(Autoscroll::center()),
             window,
@@ -690,6 +747,33 @@ impl Editor {
         state.view.update(cx, |view, cx| {
             view.select_prev(window, cx);
         });
+    }
+
+    pub fn open_peek_target(
+        &mut self,
+        _: &OpenPeekTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.active_peek.as_ref().map(|state| state.view.clone()) else {
+            cx.propagate();
+            return;
+        };
+        // Defer so `self` (the parent `Editor`) is released before `PeekView::open_selected_in_editor`
+        // updates the parent editor to dismiss peek and navigate.
+        window.defer(cx, move |window, cx| {
+            view.update(cx, |view, cx| {
+                view.open_selected_in_editor(window, cx);
+            });
+        });
+    }
+
+    pub(crate) fn resize_peek_block(&mut self, height_lines: u32, cx: &mut Context<Self>) {
+        let Some(block_id) = self.active_peek.as_ref().map(|state| state.block_id) else {
+            return;
+        };
+        self.resize_blocks(HashMap::from_iter([(block_id, height_lines)]), None, cx);
+        cx.notify();
     }
 
     pub fn peek_definition(
@@ -1005,8 +1089,7 @@ mod tests {
             assert_eq!(state.view.read(cx).selected_index(), 0);
         });
 
-        // Closing from inside PeekView (e.g. close button or Esc while focused) must not
-        // re-entrantly borrow PeekView.
+        // Toggling expanded height and closing from inside PeekView must not re-entrantly borrow.
         cx.run_until_parked();
         let peek_view = cx.editor(|editor, _window, _cx| {
             editor
@@ -1016,6 +1099,14 @@ mod tests {
                 .view
                 .clone()
         });
+        cx.update(|_window, cx| {
+            peek_view.update(cx, |view, cx| {
+                assert!(!view.expanded);
+                view.toggle_expanded(cx);
+                assert!(view.expanded);
+            });
+        });
+        cx.run_until_parked();
         cx.update(|window, cx| {
             peek_view.update(cx, |view, cx| {
                 view.close(window, cx);
@@ -1060,23 +1151,14 @@ mod tests {
             );
         });
         cx.run_until_parked();
-        let multi_peek_view = cx.editor(|editor, _window, _cx| {
-            editor
-                .active_peek
-                .as_ref()
-                .expect("active multi peek")
-                .view
-                .clone()
+        cx.update_editor(|editor, window, cx| {
+            editor.open_peek_target(&OpenPeekTarget, window, cx);
         });
-        cx.update(|window, cx| {
-            multi_peek_view.update(cx, |view, cx| {
-                view.open_selected_in_editor(window, cx);
-            });
-        });
+        cx.run_until_parked();
         cx.editor(|editor, _window, _cx| {
             assert!(
                 !editor.has_active_peek(),
-                "open_selected_in_editor should dismiss peek without panicking"
+                "OpenPeekTarget dispatched on parent editor should dismiss peek without panicking"
             );
         });
 

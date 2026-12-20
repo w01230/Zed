@@ -591,6 +591,7 @@ impl EditorElement {
         register_action(editor, window, Editor::close_peek);
         register_action(editor, window, Editor::next_peek_result);
         register_action(editor, window, Editor::prev_peek_result);
+        register_action(editor, window, Editor::open_peek_target);
         register_action(editor, window, |editor, action, window, cx| {
             editor
                 .go_to_type_definition_split(action, window, cx)
@@ -2114,21 +2115,56 @@ impl EditorElement {
                 1.0
             };
 
-            let mut element = h_flex()
-                .id(("diagnostic", row.0))
-                .h(line_height)
-                .w_full()
-                .px_1()
-                .rounded_xs()
-                .opacity(opacity)
-                .bg(severity_to_color(&diagnostic_to_render.severity)
-                    .color(cx)
-                    .opacity(0.05))
-                .text_color(severity_to_color(&diagnostic_to_render.severity).color(cx))
-                .text_sm()
-                .font(style.text.font())
-                .child(diagnostic_to_render.message.clone())
-                .into_any();
+            let diagnostic_color = severity_to_color(&diagnostic_to_render.severity).color(cx);
+            let extra_count = diagnostics.len().saturating_sub(1);
+            let mut element = if cfg!(target_os = "macos") {
+                h_flex()
+                    .id(("diagnostic", row.0))
+                    .h((line_height - px(2.)).max(px(14.)))
+                    .mt(px(1.))
+                    .w_full()
+                    .px(px(6.))
+                    .gap(px(5.))
+                    .items_center()
+                    .rounded(px(4.))
+                    .opacity(opacity)
+                    .bg(diagnostic_color.opacity(0.09))
+                    .border_1()
+                    .border_color(diagnostic_color.opacity(0.18))
+                    .text_color(diagnostic_color.opacity(0.92))
+                    .text_sm()
+                    .font(style.text.font())
+                    .child(
+                        div()
+                            .size(px(5.))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(diagnostic_color),
+                    )
+                    .child(diagnostic_to_render.message.clone())
+                    .when(extra_count > 0, |row| {
+                        row.child(
+                            div()
+                                .text_color(diagnostic_color.opacity(0.65))
+                                .child(format!("(+{extra_count})")),
+                        )
+                    })
+                    .into_any()
+            } else {
+                h_flex()
+                    .id(("diagnostic", row.0))
+                    .h(line_height)
+                    .w_full()
+                    .px_1()
+                    .rounded_xs()
+                    .opacity(opacity)
+                    .bg(diagnostic_color.opacity(0.05))
+                    .text_color(diagnostic_color)
+                    .text_sm()
+                    .font(style.text.font())
+                    .child(diagnostic_to_render.message.clone())
+                    .into_any()
+            };
 
             element.prepaint_as_root(point(pos_x, pos_y), AvailableSpace::min_size(), window, cx);
 

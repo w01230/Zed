@@ -1,20 +1,184 @@
 use anyhow::Context as _;
 use gpui::{App, Context, Entity, TaskExt, Window};
-use language::Language;
-use project::lsp_store::lsp_ext_command::SwitchSourceHeaderResult;
+use language::{Buffer, Language};
+use project::{
+    Project, ProjectItem as _, ProjectPath, lsp_store::lsp_ext_command::SwitchSourceHeaderResult,
+};
 use rpc::proto;
 use url::Url;
-use util::paths::{PathStyle, UrlExt as _};
+use util::{
+    paths::{PathStyle, UrlExt as _},
+    rel_path::{RelPath, RelPathBuf},
+};
 use workspace::{OpenOptions, OpenVisible};
 
 use crate::lsp_ext::find_specific_language_server_in_selection;
-
 use crate::{Editor, SwitchSourceHeader, element::register_action};
 
 use project::lsp_store::clangd_ext::CLANGD_SERVER_NAME;
 
+const HEADER_EXTENSIONS: &[&str] = &["h", "hpp", "hh", "hxx", "h++", "inl"];
+const SOURCE_EXTENSIONS: &[&str] = &["c", "cpp", "cc", "cxx", "c++", "mm", "m"];
+
 fn is_c_language(language: &Language) -> bool {
-    language.name() == "C++" || language.name() == "C"
+    matches!(
+        language.name().as_ref(),
+        "C++" | "C" | "Objective-C" | "Objective-C++"
+    )
+}
+
+fn counterpart_extensions(extension: &str) -> Option<&'static [&'static str]> {
+    let lower = extension.to_ascii_lowercase();
+    if HEADER_EXTENSIONS.contains(&lower.as_str()) {
+        Some(SOURCE_EXTENSIONS)
+    } else if SOURCE_EXTENSIONS.contains(&lower.as_str()) {
+        Some(HEADER_EXTENSIONS)
+    } else {
+        None
+    }
+}
+
+fn is_c_family_path(path: &RelPath) -> bool {
+    path.extension()
+        .is_some_and(|extension| counterpart_extensions(extension).is_some())
+}
+
+fn mirrored_directory_candidates(path: &RelPath, stem: &str, target_ext: &str) -> Vec<RelPathBuf> {
+    let Some(parent) = path.parent() else {
+        return Vec::new();
+    };
+    let components: Vec<&str> = parent.components().collect();
+    let file_name = format!("{stem}.{target_ext}");
+    let swaps: &[(&str, &[&str])] = &[
+        ("src", &["include", "inc"]),
+        ("source", &["include", "inc"]),
+        ("sources", &["include", "inc"]),
+        ("include", &["src", "source", "sources"]),
+        ("inc", &["src", "source", "sources"]),
+    ];
+
+    let mut candidates = Vec::new();
+    for (index, component) in components.iter().enumerate() {
+        let lower = component.to_ascii_lowercase();
+        for &(from, replacements) in swaps {
+            if lower == from {
+                for replacement in replacements {
+                    let mut parts: Vec<&str> = components.clone();
+                    parts[index] = replacement;
+                    let mut joined = parts.join("/");
+                    if !joined.is_empty() {
+                        joined.push('/');
+                    }
+                    joined.push_str(&file_name);
+                    if let Ok(candidate) = RelPath::from_unix_str(&joined) {
+                        candidates.push(candidate.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    candidates
+}
+
+fn common_prefix_components(left: &RelPath, right: &RelPath) -> usize {
+    left.components()
+        .zip(right.components())
+        .take_while(|(a, b)| a == b)
+        .count()
+}
+
+fn resolve_counterpart_rel_path<'a>(
+    current_path: &RelPath,
+    all_file_paths: impl IntoIterator<Item = &'a RelPath>,
+) -> Option<RelPathBuf> {
+    let extension = current_path.extension()?;
+    let target_extensions = counterpart_extensions(extension)?;
+    let stem = current_path.file_stem()?;
+
+    let all_paths: Vec<&RelPath> = all_file_paths.into_iter().collect();
+
+    // 1. Exact sibling in the same directory.
+    if let Some(parent) = current_path.parent() {
+        for target_ext in target_extensions {
+            let file_name = format!("{stem}.{target_ext}");
+            let sibling_str = if parent.is_empty() {
+                file_name
+            } else {
+                format!("{}/{file_name}", parent.as_unix_str())
+            };
+            if let Ok(sibling) = RelPath::from_unix_str(&sibling_str)
+                && all_paths.iter().any(|path| *path == sibling)
+            {
+                return Some(sibling.to_owned());
+            }
+        }
+    }
+
+    // 2. Mirrored src/ <-> include/ directory structure.
+    for target_ext in target_extensions {
+        for candidate in mirrored_directory_candidates(current_path, stem, target_ext) {
+            if all_paths.iter().any(|path| *path == &*candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+
+    // 3. Best matching stem anywhere in the worktree (closest directory + extension priority).
+    let mut best: Option<(usize, usize, &RelPath)> = None;
+    for candidate in all_paths {
+        if candidate == current_path {
+            continue;
+        }
+        if candidate.file_stem() != Some(stem) {
+            continue;
+        }
+        let Some(ext) = candidate.extension() else {
+            continue;
+        };
+        let ext_lower = ext.to_ascii_lowercase();
+        let Some(ext_rank) = target_extensions
+            .iter()
+            .position(|allowed| *allowed == ext_lower.as_str())
+        else {
+            continue;
+        };
+        let shared = common_prefix_components(current_path, candidate);
+        let replace = match best {
+            None => true,
+            Some((best_shared, best_rank, best_path)) => {
+                shared > best_shared
+                    || (shared == best_shared && ext_rank < best_rank)
+                    || (shared == best_shared
+                        && ext_rank == best_rank
+                        && candidate.as_unix_str().len() < best_path.as_unix_str().len())
+            }
+        };
+        if replace {
+            best = Some((shared, ext_rank, candidate));
+        }
+    }
+
+    best.map(|(_, _, path)| path.to_owned())
+}
+
+fn find_counterpart_in_project(
+    project: &Entity<Project>,
+    buffer: &Entity<Buffer>,
+    cx: &App,
+) -> Option<ProjectPath> {
+    let project_path = buffer.read(cx).project_path(cx)?;
+    let worktree = project
+        .read(cx)
+        .worktree_for_id(project_path.worktree_id, cx)?;
+    let worktree_ref = worktree.read(cx);
+    let target_rel_path = resolve_counterpart_rel_path(
+        &project_path.path,
+        worktree_ref.files(false, 0).map(|entry| entry.path.as_ref()),
+    )?;
+    Some(ProjectPath {
+        worktree_id: project_path.worktree_id,
+        path: target_rel_path.into(),
+    })
 }
 
 pub fn switch_source_header(
@@ -23,22 +187,40 @@ pub fn switch_source_header(
     window: &mut Window,
     cx: &mut Context<Editor>,
 ) {
-    let Some(project) = &editor.project else {
+    let Some(project) = editor.project.clone() else {
         return;
     };
     let Some(workspace) = editor.workspace() else {
         return;
     };
 
-    let Some((_, _, server_to_query, buffer)) =
-        find_specific_language_server_in_selection(editor, cx, is_c_language, CLANGD_SERVER_NAME)
-    else {
+    let lsp_target =
+        find_specific_language_server_in_selection(editor, cx, is_c_language, CLANGD_SERVER_NAME);
+
+    let active_buffer = lsp_target
+        .as_ref()
+        .map(|(_, _, _, buffer)| buffer.clone())
+        .or_else(|| editor.buffer().read(cx).as_singleton());
+
+    let Some(buffer) = active_buffer else {
         return;
     };
-    let project = project.clone();
+
+    let fallback_path = find_counterpart_in_project(&project, &buffer, cx);
+    let Some((_, _, server_to_query, lsp_buffer)) = lsp_target else {
+        if let Some(target_path) = fallback_path {
+            workspace
+                .update(cx, |workspace, cx| {
+                    workspace.open_path(target_path, None, true, window, cx)
+                })
+                .detach_and_log_err(cx);
+        }
+        return;
+    };
+
     let upstream_client = project.read(cx).lsp_store().read(cx).upstream_client();
     cx.spawn_in(window, async move |_editor, cx| {
-        let source_file = buffer.read_with(cx, |buffer, _| {
+        let source_file = lsp_buffer.read_with(cx, |buffer, _| {
             buffer
                 .file()
                 .map(|file| file.path())
@@ -46,23 +228,22 @@ pub fn switch_source_header(
                 .unwrap_or_else(|| "Unknown".to_string())
         });
 
-        let switch_source_header = if let Some((client, project_id)) = upstream_client {
-            let buffer_id = buffer.read_with(cx, |buffer, _| buffer.remote_id());
+        let lsp_result = if let Some((client, project_id)) = upstream_client {
+            let buffer_id = lsp_buffer.read_with(cx, |buffer, _| buffer.remote_id());
             let request = proto::LspExtSwitchSourceHeader {
                 project_id,
                 buffer_id: buffer_id.to_proto(),
                 server_id: server_to_query.to_proto(),
             };
-            let response = client
+            client
                 .request(request)
                 .await
-                .context("lsp ext switch source header proto request")?;
-            SwitchSourceHeaderResult(response.target_file)
+                .map(|response| SwitchSourceHeaderResult(response.target_file))
         } else {
             project
                 .update(cx, |project, cx| {
                     project.request_lsp(
-                        buffer,
+                        lsp_buffer,
                         project::LanguageServerToQuery::Other(server_to_query),
                         project::lsp_store::lsp_ext_command::SwitchSourceHeader {
                             server_id: server_to_query,
@@ -71,14 +252,23 @@ pub fn switch_source_header(
                     )
                 })
                 .await
-                .with_context(|| {
-                    format!("Switch source/header LSP request for path \"{source_file}\" failed")
-                })?
         };
 
-        if switch_source_header.0.is_empty() {
-            return Ok(());
-        }
+        let switch_source_header = match lsp_result {
+            Ok(result) if !result.0.is_empty() => result,
+            _ => {
+                if let Some(target_path) = fallback_path {
+                    return workspace
+                        .update_in(cx, |workspace, window, cx| {
+                            workspace.open_path(target_path, None, true, window, cx)
+                        })?
+                        .await
+                        .map(|_| ());
+                }
+                return Ok(());
+            }
+        };
+
         let path_style = workspace.update(cx, |ws, cx| ws.path_style(cx));
         let path = Url::parse(&switch_source_header.0).with_context(|| {
             format!(
@@ -88,7 +278,7 @@ pub fn switch_source_header(
         })?;
         let path = path.to_file_path_ext(path_style).map_err(|()| {
             anyhow::anyhow!(
-                "URL conversion to file path failed for \"{}\"",
+                "URL conversion to file path failed for \"{}\" (from \"{source_file}\")",
                 switch_source_header.0
             )
         })?;
@@ -118,15 +308,60 @@ pub fn switch_source_header(
 }
 
 pub fn apply_related_actions(editor: &Entity<Editor>, window: &mut Window, cx: &mut App) {
-    if editor
+    let has_c_buffer = editor
         .read(cx)
         .buffer()
         .read(cx)
         .all_buffers()
         .into_iter()
-        .filter_map(|buffer| buffer.read(cx).language())
-        .any(|language| is_c_language(language))
-    {
+        .any(|buffer| {
+            let buffer = buffer.read(cx);
+            buffer.language().is_some_and(|language| is_c_language(language))
+                || buffer
+                    .file()
+                    .is_some_and(|file| is_c_family_path(file.path()))
+        });
+    if has_c_buffer {
         register_action(editor, window, switch_source_header);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use util::rel_path::rel_path;
+
+    #[test]
+    fn test_resolve_counterpart_rel_path_prefers_sibling_then_mirrored_then_closest() {
+        let files = [
+            rel_path("src/kernel/task.c"),
+            rel_path("src/kernel/task.h"),
+            rel_path("src/drivers/uart.c"),
+            rel_path("include/drivers/uart.h"),
+            rel_path("kernel/sched.c"),
+            rel_path("arch/arm/sched.h"),
+            rel_path("kernel/internal/sched.h"),
+        ];
+
+        assert_eq!(
+            resolve_counterpart_rel_path(rel_path("src/kernel/task.c"), files).as_deref(),
+            Some(rel_path("src/kernel/task.h"))
+        );
+        assert_eq!(
+            resolve_counterpart_rel_path(rel_path("src/kernel/task.h"), files).as_deref(),
+            Some(rel_path("src/kernel/task.c"))
+        );
+        assert_eq!(
+            resolve_counterpart_rel_path(rel_path("src/drivers/uart.c"), files).as_deref(),
+            Some(rel_path("include/drivers/uart.h"))
+        );
+        assert_eq!(
+            resolve_counterpart_rel_path(rel_path("include/drivers/uart.h"), files).as_deref(),
+            Some(rel_path("src/drivers/uart.c"))
+        );
+        assert_eq!(
+            resolve_counterpart_rel_path(rel_path("kernel/sched.c"), files).as_deref(),
+            Some(rel_path("kernel/internal/sched.h"))
+        );
     }
 }

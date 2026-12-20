@@ -7,6 +7,14 @@
       "name": "Cursor Dark",
       "appearance": "dark",
       "style": {
+        "accents": [
+          "#c6deffff",
+          "#8fbfffff",
+          "#71aeffff",
+          "#ffc6daff",
+          "#ff90bcff",
+          "#ff6cacff"
+        ],
         "border": "#f5f5f51f",
         "border.variant": "#f5f5f514",
         "border.focused": "#f5f5f533",
@@ -526,6 +534,14 @@
       "name": "Cursor Light",
       "appearance": "light",
       "style": {
+        "accents": [
+          "#033872ff",
+          "#085ab2ff",
+          "#0b6dd3ff",
+          "#6c0e3eff",
+          "#a71c63ff",
+          "#c62378ff"
+        ],
         "border": "#1c1c1c1f",
         "border.variant": "#1c1c1c14",
         "border.focused": "#1c1c1c33",
