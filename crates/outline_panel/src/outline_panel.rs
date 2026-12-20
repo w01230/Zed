@@ -6301,8 +6301,8 @@ impl OutlinePanel {
 
             let options_menu = PopoverMenu::new("outline-sort-menu")
                 .with_handle(self.options_menu_handle.clone())
-                .anchor(PopoverAnchor::BottomRight)
-                .attach(PopoverAnchor::TopRight)
+                .anchor(PopoverAnchor::TopRight)
+                .attach(PopoverAnchor::BottomRight)
                 .menu(move |window, cx| {
                     let focus_handle = focus_handle.clone();
                     Some(ContextMenu::build(window, cx, move |menu, _, _| {
@@ -6368,7 +6368,7 @@ impl OutlinePanel {
                 .gap_1()
                 .items_center()
                 .justify_between()
-                .border_t_1()
+                .border_b_1()
                 .border_color(colors.border_variant)
                 .child(
                     h_flex()
@@ -6453,7 +6453,7 @@ impl OutlinePanel {
             .p_2()
             .h(Tab::container_height(cx))
             .justify_between()
-            .border_t_1()
+            .border_b_1()
             .border_color(cx.theme().colors().border)
             .child(
                 h_flex()
@@ -6760,6 +6760,9 @@ impl Render for OutlinePanel {
                 }),
             )
             .track_focus(&self.focus_handle)
+            .when(show_filter_footer, |outline_panel| {
+                outline_panel.child(self.render_filter_footer(pinned, window, cx))
+            })
             .when_some(search_query_text, |outline_panel, query_text| {
                 outline_panel.child(
                     h_flex()
@@ -6774,9 +6777,6 @@ impl Render for OutlinePanel {
                 )
             })
             .child(self.render_main_contents(query, show_indent_guides, indent_size, window, cx))
-            .when(show_filter_footer, |outline_panel| {
-                outline_panel.child(self.render_filter_footer(pinned, window, cx))
-            })
     }
 }
 
