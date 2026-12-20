@@ -8,10 +8,10 @@ use client::proto;
 use db::kvp::KeyValueStore;
 
 use gpui::{
-    Action, Anchor, AnyView, App, Axis, Context, Entity, EntityId, EventEmitter, FocusHandle,
-    Focusable, IntoElement, KeyContext, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement,
-    Render, SharedString, StyleRefinement, Styled, Subscription, WeakEntity, Window, deferred, div,
-    px,
+    Action, Anchor, AnyView, App, Axis, Context, DragMoveEvent, Empty, Entity, EntityId,
+    EventEmitter, FocusHandle, Focusable, IntoElement, KeyContext, MouseButton, MouseDownEvent,
+    MouseUpEvent, ParentElement, Render, SharedString, StyleRefinement, Styled, Subscription,
+    WeakEntity, Window, deferred, div, px,
 };
 use serde::{Deserialize, Serialize};
 use settings::{Settings, SettingsStore, TerminalDockPosition};
@@ -23,6 +23,28 @@ use ui::{
 use util::ResultExt as _;
 
 pub(crate) const RESIZE_HANDLE_SIZE: Pixels = px(6.);
+
+const PROJECT_PANEL_KEY: &str = "ProjectPanel";
+const OUTLINE_PANEL_KEY: &str = "OutlinePanel";
+const STACKED_OUTLINE_STATE_KEY: &str = "dock_stacked_outline_state";
+const DEFAULT_STACKED_OUTLINE_HEIGHT: Pixels = px(280.);
+const MIN_STACKED_OUTLINE_HEIGHT: Pixels = px(110.);
+const MIN_STACKED_PROJECT_HEIGHT: Pixels = px(120.);
+
+#[derive(Clone)]
+struct DraggedStackedOutlineSash;
+
+impl Render for DraggedStackedOutlineSash {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct StackedOutlineState {
+    height: f32,
+    collapsed: bool,
+}
 
 pub enum PanelEvent {
     ZoomIn,
@@ -285,6 +307,8 @@ pub struct Dock {
     has_macos_traffic_lights: bool,
     traffic_light_accessory: Option<AnyView>,
     window_drag: ui::utils::WindowDragState,
+    stacked_outline_height: Pixels,
+    stacked_outline_collapsed: bool,
     _subscriptions: [Subscription; 2],
 }
 
@@ -378,6 +402,7 @@ pub struct PanelSizeState {
 struct PanelEntry {
     panel: Arc<dyn PanelHandle>,
     size_state: PanelSizeState,
+    is_active: bool,
     _subscriptions: [Subscription; 4],
 }
 
@@ -441,6 +466,19 @@ impl Dock {
                     dock.zoom_layer_open = is_zoomed;
                 }
             });
+            let persisted_stacked_state = KeyValueStore::global(cx)
+                .read_kvp(STACKED_OUTLINE_STATE_KEY)
+                .log_err()
+                .flatten()
+                .and_then(|json| serde_json::from_str::<StackedOutlineState>(&json).log_err());
+            let (stacked_outline_height, stacked_outline_collapsed) = match persisted_stacked_state
+            {
+                Some(state) => (
+                    px(state.height).max(MIN_STACKED_OUTLINE_HEIGHT),
+                    state.collapsed,
+                ),
+                None => (DEFAULT_STACKED_OUTLINE_HEIGHT, false),
+            };
             Self {
                 position,
                 workspace: workspace.downgrade(),
@@ -455,6 +493,8 @@ impl Dock {
                 has_macos_traffic_lights: false,
                 traffic_light_accessory: None,
                 window_drag: Default::default(),
+                stacked_outline_height,
+                stacked_outline_collapsed,
             }
         });
 
@@ -588,12 +628,89 @@ impl Dock {
         self.set_open_internal(open, window, cx);
     }
 
+    fn stacked_project_outline_indices(&self) -> Option<(usize, usize)> {
+        if !matches!(self.position, DockPosition::Left | DockPosition::Right) {
+            return None;
+        }
+        let project_ix = self
+            .panel_entries
+            .iter()
+            .position(|entry| entry.panel.panel_key() == PROJECT_PANEL_KEY)?;
+        let outline_ix = self
+            .panel_entries
+            .iter()
+            .position(|entry| entry.panel.panel_key() == OUTLINE_PANEL_KEY)?;
+        Some((project_ix, outline_ix))
+    }
+
+    pub fn is_showing_stacked_project_outline(&self) -> bool {
+        if !self.is_open {
+            return false;
+        }
+        self.stacked_project_outline_indices()
+            .is_some_and(|(project_ix, outline_ix)| {
+                self.active_panel_index == Some(project_ix)
+                    || self.active_panel_index == Some(outline_ix)
+            })
+    }
+
+    fn persist_stacked_outline_state(&self, cx: &App) {
+        let state = StackedOutlineState {
+            height: f32::from(self.stacked_outline_height),
+            collapsed: self.stacked_outline_collapsed,
+        };
+        if let Ok(json) = serde_json::to_string(&state) {
+            let kvp = KeyValueStore::global(cx);
+            cx.background_spawn(async move {
+                kvp.write_kvp(STACKED_OUTLINE_STATE_KEY.to_string(), json)
+                    .await
+                    .log_err();
+            })
+            .detach();
+        }
+    }
+
+    pub fn toggle_stacked_outline_collapsed(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.stacked_outline_collapsed = !self.stacked_outline_collapsed;
+        self.sync_stacked_panel_activation(window, cx);
+        self.persist_stacked_outline_state(cx);
+        cx.notify();
+    }
+
+    fn sync_stacked_panel_activation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((project_ix, outline_ix)) = self.stacked_project_outline_indices() else {
+            return;
+        };
+        let showing_stacked = self.is_showing_stacked_project_outline();
+        let desired_project = showing_stacked;
+        let desired_outline = showing_stacked && !self.stacked_outline_collapsed;
+
+        if let Some(entry) = self.panel_entries.get_mut(project_ix)
+            && entry.is_active != desired_project
+        {
+            entry.is_active = desired_project;
+            entry.panel.set_active(desired_project, window, cx);
+        }
+        if let Some(entry) = self.panel_entries.get_mut(outline_ix)
+            && entry.is_active != desired_outline
+        {
+            entry.is_active = desired_outline;
+            entry.panel.set_active(desired_outline, window, cx);
+        }
+    }
+
     fn set_open_internal(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         if open != self.is_open {
             self.is_open = open;
-            if let Some(active_panel) = self.active_panel_entry() {
+            if let Some(active_panel) = self.active_panel_entry_mut() {
+                active_panel.is_active = open;
                 active_panel.panel.set_active(open, window, cx);
             }
+            self.sync_stacked_panel_activation(window, cx);
 
             cx.notify();
         }
@@ -816,6 +933,7 @@ impl Dock {
             PanelEntry {
                 panel: Arc::new(panel.clone()),
                 size_state,
+                is_active: false,
                 _subscriptions: subscriptions,
             },
         );
@@ -826,6 +944,8 @@ impl Dock {
             self.activate_panel_internal(index, window, cx);
             self.set_open_internal(true, window, cx);
         }
+
+        self.sync_stacked_panel_activation(window, cx);
 
         cx.notify();
         index
@@ -922,7 +1042,11 @@ impl Dock {
                 }
             }
 
-            self.panel_entries.remove(panel_ix);
+            let removed = self.panel_entries.remove(panel_ix);
+            if removed.is_active {
+                removed.panel.set_active(false, window, cx);
+            }
+            self.sync_stacked_panel_activation(window, cx);
             cx.notify();
 
             true
@@ -948,16 +1072,44 @@ impl Dock {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mut expanded_stacked_outline = false;
+        if let Some((_, outline_ix)) = self.stacked_project_outline_indices()
+            && panel_ix == outline_ix
+            && self.stacked_outline_collapsed
+        {
+            self.stacked_outline_collapsed = false;
+            self.persist_stacked_outline_state(cx);
+            expanded_stacked_outline = true;
+        }
+
         if Some(panel_ix) != self.active_panel_index {
-            if let Some(active_panel) = self.active_panel_entry() {
+            let stacked_pair = self.stacked_project_outline_indices();
+            let switching_within_stacked_pair = stacked_pair.is_some_and(|(project_ix, outline_ix)| {
+                let prev_in_pair = self.active_panel_index == Some(project_ix)
+                    || self.active_panel_index == Some(outline_ix);
+                let next_in_pair = panel_ix == project_ix || panel_ix == outline_ix;
+                prev_in_pair && next_in_pair
+            });
+
+            if !switching_within_stacked_pair
+                && let Some(active_panel) = self.active_panel_entry_mut()
+            {
+                active_panel.is_active = false;
                 active_panel.panel.set_active(false, window, cx);
             }
 
             self.active_panel_index = Some(panel_ix);
-            if let Some(active_panel) = self.active_panel_entry() {
+            if let Some(active_panel) = self.active_panel_entry_mut()
+                && (!switching_within_stacked_pair || !active_panel.is_active)
+            {
+                active_panel.is_active = true;
                 active_panel.panel.set_active(true, window, cx);
             }
 
+            self.sync_stacked_panel_activation(window, cx);
+            cx.notify();
+        } else if expanded_stacked_outline {
+            self.sync_stacked_panel_activation(window, cx);
             cx.notify();
         }
     }
@@ -1414,6 +1566,24 @@ impl Render for Dock {
             };
             let is_window_inactive = cfg!(target_os = "macos") && !window.is_window_active();
 
+            let stacked_panels = self
+                .is_showing_stacked_project_outline()
+                .then(|| self.stacked_project_outline_indices())
+                .flatten()
+                .and_then(|(project_ix, outline_ix)| {
+                    let project_panel = self.panel_entries.get(project_ix)?.panel.clone();
+                    let outline_panel = self.panel_entries.get(outline_ix)?.panel.clone();
+                    if project_panel.is_zoomed(window, cx) || outline_panel.is_zoomed(window, cx) {
+                        None
+                    } else {
+                        Some((project_panel, outline_panel))
+                    }
+                });
+            let active_panel = entry.panel.clone();
+            let stacked_outline_height = self.stacked_outline_height;
+            let stacked_outline_collapsed = self.stacked_outline_collapsed;
+            let ghost_hover = cx.theme().colors().ghost_element_hover;
+
             div()
                 .id("dock-panel")
                 .key_context(dispatch_context)
@@ -1481,12 +1651,171 @@ impl Render for Dock {
                                         this.size_full()
                                     }
                                 })
-                                .child(
-                                    entry
-                                        .panel
-                                        .to_any()
-                                        .cached(StyleRefinement::default().v_flex().size_full()),
-                                ),
+                                .map(|container| {
+                                    if let Some((project_panel, outline_panel)) = stacked_panels {
+                                        let stacked_sash = div()
+                                            .id("dock-stacked-outline-sash")
+                                            .group("dock-stacked-outline-sash")
+                                            .absolute()
+                                            .top(px(-3.))
+                                            .left_0()
+                                            .w_full()
+                                            .h(px(7.))
+                                            .cursor_row_resize()
+                                            .flex()
+                                            .items_center()
+                                            .child(
+                                                div().w_full().h(px(2.)).group_hover(
+                                                    "dock-stacked-outline-sash",
+                                                    |style| style.bg(sash_hover_color),
+                                                ),
+                                            )
+                                            .on_drag(
+                                                DraggedStackedOutlineSash,
+                                                |drag, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    cx.new(|_| drag.clone())
+                                                },
+                                            )
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|_, _: &MouseDownEvent, _, cx| {
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .on_mouse_up(
+                                                MouseButton::Left,
+                                                cx.listener(|dock, e: &MouseUpEvent, _, cx| {
+                                                    if e.click_count == 2 {
+                                                        dock.stacked_outline_height =
+                                                            DEFAULT_STACKED_OUTLINE_HEIGHT;
+                                                        dock.persist_stacked_outline_state(cx);
+                                                        cx.notify();
+                                                        cx.stop_propagation();
+                                                    }
+                                                }),
+                                            )
+                                            .occlude();
+
+                                        container.child(
+                                            v_flex()
+                                                .id("dock-stacked-project-outline")
+                                                .size_full()
+                                                .overflow_hidden()
+                                                .on_drag_move::<DraggedStackedOutlineSash>(
+                                                    cx.listener(
+                                                        |dock,
+                                                         event: &DragMoveEvent<
+                                                            DraggedStackedOutlineSash,
+                                                        >,
+                                                         _window,
+                                                         cx| {
+                                                            let container_height =
+                                                                event.bounds.size.height;
+                                                            if container_height <= px(0.) {
+                                                                return;
+                                                            }
+                                                            let max_height = (container_height
+                                                                - MIN_STACKED_PROJECT_HEIGHT)
+                                                                .max(MIN_STACKED_OUTLINE_HEIGHT);
+                                                            let next_height =
+                                                                (event.bounds.bottom()
+                                                                    - event.event.position.y)
+                                                                    .clamp(
+                                                                        MIN_STACKED_OUTLINE_HEIGHT,
+                                                                        max_height,
+                                                                    );
+                                                            if dock.stacked_outline_height
+                                                                != next_height
+                                                            {
+                                                                dock.stacked_outline_height =
+                                                                    next_height;
+                                                                cx.notify();
+                                                            }
+                                                        },
+                                                    ),
+                                                )
+                                                .on_drop::<DraggedStackedOutlineSash>(cx.listener(
+                                                    |dock, _, _, cx| {
+                                                        dock.persist_stacked_outline_state(cx);
+                                                    },
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .id("dock-stacked-project-panel")
+                                                        .flex_1()
+                                                        .min_h_0()
+                                                        .w_full()
+                                                        .overflow_hidden()
+                                                        .child(project_panel.to_any().cached(
+                                                            StyleRefinement::default()
+                                                                .v_flex()
+                                                                .size_full(),
+                                                        )),
+                                                )
+                                                .when(!stacked_outline_collapsed, |stack| {
+                                                    stack.child(
+                                                        div()
+                                                            .id("dock-stacked-outline-panel")
+                                                            .relative()
+                                                            .flex_none()
+                                                            .h(stacked_outline_height)
+                                                            .w_full()
+                                                            .border_t_1()
+                                                            .border_color(border_color)
+                                                            .overflow_hidden()
+                                                            .child(outline_panel.to_any().cached(
+                                                                StyleRefinement::default()
+                                                                    .v_flex()
+                                                                    .size_full(),
+                                                            ))
+                                                            .child(stacked_sash),
+                                                    )
+                                                })
+                                                .when(stacked_outline_collapsed, |stack| {
+                                                    stack.child(
+                                                        h_flex()
+                                                            .id(
+                                                                "dock-stacked-outline-collapsed-bar",
+                                                            )
+                                                            .flex_none()
+                                                            .w_full()
+                                                            .h(px(24.))
+                                                            .px(px(10.))
+                                                            .gap(px(5.))
+                                                            .items_center()
+                                                            .border_t_1()
+                                                            .border_color(border_color)
+                                                            .cursor_pointer()
+                                                            .hover(move |style| {
+                                                                style.bg(ghost_hover)
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                |dock, _, window, cx| {
+                                                                    dock.toggle_stacked_outline_collapsed(
+                                                                        window, cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                Icon::new(IconName::ChevronRight)
+                                                                    .size(IconSize::XSmall)
+                                                                    .color(Color::Muted),
+                                                            )
+                                                            .child(
+                                                                Label::new("Outline")
+                                                                    .size(LabelSize::Small)
+                                                                    .color(Color::Muted),
+                                                            ),
+                                                    )
+                                                }),
+                                        )
+                                    } else {
+                                        container.child(active_panel.to_any().cached(
+                                            StyleRefinement::default().v_flex().size_full(),
+                                        ))
+                                    }
+                                }),
                         ),
                 )
                 .when(self.resizable(cx), |this| {
@@ -1526,6 +1855,8 @@ impl Render for PanelButtons {
 
         let dock_entity = self.dock.clone();
         let workspace = dock.workspace.clone();
+        let showing_stacked = dock.is_showing_stacked_project_outline();
+        let stacked_outline_collapsed = dock.stacked_outline_collapsed;
         let mut buttons: Vec<_> = dock
             .panel_entries
             .iter()
@@ -1540,14 +1871,35 @@ impl Render for PanelButtons {
                     })
                     .log_err()?;
                 let name = entry.panel.persistent_name();
+                let panel_key = entry.panel.panel_key();
                 let panel = entry.panel.clone();
                 let supports_flexible = panel.supports_flexible_size(cx);
                 let currently_flexible = panel.has_flexible_size(window, cx);
                 let dock_for_menu = dock_entity.clone();
+                let dock_for_click = dock_entity.clone();
                 let workspace_for_menu = workspace.clone();
 
-                let is_active_button = Some(i) == active_index && is_open;
-                let (action, tooltip) = if is_active_button {
+                let is_stacked_outline_button =
+                    showing_stacked && panel_key == OUTLINE_PANEL_KEY;
+                let is_stacked_project_button =
+                    showing_stacked && panel_key == PROJECT_PANEL_KEY;
+
+                let is_active_button = if is_stacked_project_button {
+                    true
+                } else if is_stacked_outline_button {
+                    !stacked_outline_collapsed
+                } else {
+                    Some(i) == active_index && is_open
+                };
+                let (action, tooltip) = if is_stacked_outline_button {
+                    let action = entry.panel.toggle_action(window, cx);
+                    let tooltip: SharedString = if stacked_outline_collapsed {
+                        "Expand Outline".into()
+                    } else {
+                        "Collapse Outline".into()
+                    };
+                    (action, tooltip)
+                } else if is_active_button {
                     let action = dock.toggle_action();
 
                     let tooltip: SharedString =
@@ -1666,8 +2018,14 @@ impl Render for PanelButtons {
                                 .on_click({
                                     let action = action.boxed_clone();
                                     move |_, window, cx| {
-                                        window.focus(&focus_handle, cx);
-                                        window.dispatch_action(action.boxed_clone(), cx)
+                                        if is_stacked_outline_button {
+                                            dock_for_click.update(cx, |dock, cx| {
+                                                dock.toggle_stacked_outline_collapsed(window, cx);
+                                            });
+                                        } else {
+                                            window.focus(&focus_handle, cx);
+                                            window.dispatch_action(action.boxed_clone(), cx);
+                                        }
                                     }
                                 })
                                 .when(!is_active, |this| {
@@ -1887,5 +2245,191 @@ pub mod test {
         fn focus_handle(&self, _cx: &App) -> FocusHandle {
             self.focus_handle.clone()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MultiWorkspace;
+    use gpui::TestAppContext;
+    use project::{FakeFs, Project};
+
+    macro_rules! define_named_test_panel {
+        ($struct_name:ident, $key:literal, $priority:literal) => {
+            struct $struct_name {
+                position: DockPosition,
+                active: bool,
+                zoomed: bool,
+                focus_handle: FocusHandle,
+            }
+
+            impl EventEmitter<PanelEvent> for $struct_name {}
+
+            impl $struct_name {
+                fn new(position: DockPosition, cx: &mut App) -> Self {
+                    Self {
+                        position,
+                        active: false,
+                        zoomed: false,
+                        focus_handle: cx.focus_handle(),
+                    }
+                }
+            }
+
+            impl Render for $struct_name {
+                fn render(
+                    &mut self,
+                    _window: &mut Window,
+                    cx: &mut Context<Self>,
+                ) -> impl IntoElement {
+                    div().id($key).track_focus(&self.focus_handle(cx))
+                }
+            }
+
+            impl Focusable for $struct_name {
+                fn focus_handle(&self, _cx: &App) -> FocusHandle {
+                    self.focus_handle.clone()
+                }
+            }
+
+            impl Panel for $struct_name {
+                fn persistent_name() -> &'static str {
+                    $key
+                }
+                fn panel_key() -> &'static str {
+                    $key
+                }
+                fn position(&self, _window: &Window, _cx: &App) -> DockPosition {
+                    self.position
+                }
+                fn position_is_valid(&self, _: DockPosition) -> bool {
+                    true
+                }
+                fn set_position(
+                    &mut self,
+                    position: DockPosition,
+                    _window: &mut Window,
+                    _cx: &mut Context<Self>,
+                ) {
+                    self.position = position;
+                }
+                fn default_size(&self, _window: &Window, _cx: &App) -> Pixels {
+                    px(240.)
+                }
+                fn icon(&self, _window: &Window, _cx: &App) -> Option<ui::IconName> {
+                    None
+                }
+                fn icon_tooltip(&self, _window: &Window, _cx: &App) -> Option<&'static str> {
+                    None
+                }
+                fn toggle_action(&self) -> Box<dyn Action> {
+                    test::ToggleTestPanel.boxed_clone()
+                }
+                fn is_zoomed(&self, _window: &Window, _cx: &App) -> bool {
+                    self.zoomed
+                }
+                fn set_zoomed(
+                    &mut self,
+                    zoomed: bool,
+                    _window: &mut Window,
+                    _cx: &mut Context<Self>,
+                ) {
+                    self.zoomed = zoomed;
+                }
+                fn set_active(
+                    &mut self,
+                    active: bool,
+                    _window: &mut Window,
+                    _cx: &mut Context<Self>,
+                ) {
+                    self.active = active;
+                }
+                fn activation_priority(&self) -> u32 {
+                    $priority
+                }
+            }
+        };
+    }
+
+    define_named_test_panel!(StackedProjectPanel, "ProjectPanel", 1);
+    define_named_test_panel!(StackedOutlinePanel, "OutlinePanel", 2);
+    define_named_test_panel!(StackedOtherPanel, "GitPanel", 3);
+
+    #[gpui::test]
+    async fn test_stacked_project_and_outline_dock_lifecycle(cx: &mut TestAppContext) {
+        crate::tests::init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = cx.read(|cx| multi_workspace.read(cx).workspace().clone());
+
+        let (project_panel, outline_panel, other_panel, left_dock) =
+            workspace.update_in(cx, |workspace, window, cx| {
+                let project_panel = cx.new(|cx| StackedProjectPanel::new(DockPosition::Left, cx));
+                let outline_panel = cx.new(|cx| StackedOutlinePanel::new(DockPosition::Left, cx));
+                let other_panel = cx.new(|cx| StackedOtherPanel::new(DockPosition::Left, cx));
+                workspace.add_panel(project_panel.clone(), window, cx);
+                workspace.add_panel(outline_panel.clone(), window, cx);
+                workspace.add_panel(other_panel.clone(), window, cx);
+                (
+                    project_panel,
+                    outline_panel,
+                    other_panel,
+                    workspace.left_dock().clone(),
+                )
+            });
+
+        // Opening dock on ProjectPanel activates BOTH ProjectPanel and OutlinePanel.
+        left_dock.update_in(cx, |dock, window, cx| {
+            let project_ix = dock.panel_index_for_type::<StackedProjectPanel>().unwrap();
+            dock.activate_panel(project_ix, window, cx);
+            dock.set_open(true, window, cx);
+            assert!(dock.is_showing_stacked_project_outline());
+        });
+        cx.run_until_parked();
+        cx.read(|cx| {
+            assert!(project_panel.read(cx).active);
+            assert!(outline_panel.read(cx).active);
+            assert!(!other_panel.read(cx).active);
+        });
+
+        // Collapsing stacked Outline deactivates OutlinePanel while keeping ProjectPanel active.
+        left_dock.update_in(cx, |dock, window, cx| {
+            dock.toggle_stacked_outline_collapsed(window, cx);
+            assert!(dock.stacked_outline_collapsed);
+        });
+        cx.run_until_parked();
+        cx.read(|cx| {
+            assert!(project_panel.read(cx).active);
+            assert!(!outline_panel.read(cx).active);
+        });
+
+        // Activating OutlinePanel auto-expands and keeps both active.
+        left_dock.update_in(cx, |dock, window, cx| {
+            let outline_ix = dock.panel_index_for_type::<StackedOutlinePanel>().unwrap();
+            dock.activate_panel(outline_ix, window, cx);
+            assert!(!dock.stacked_outline_collapsed);
+            assert!(dock.is_showing_stacked_project_outline());
+        });
+        cx.run_until_parked();
+        cx.read(|cx| {
+            assert!(project_panel.read(cx).active);
+            assert!(outline_panel.read(cx).active);
+        });
+
+        // Switching to GitPanel deactivates both ProjectPanel and OutlinePanel.
+        left_dock.update_in(cx, |dock, window, cx| {
+            let other_ix = dock.panel_index_for_type::<StackedOtherPanel>().unwrap();
+            dock.activate_panel(other_ix, window, cx);
+            assert!(!dock.is_showing_stacked_project_outline());
+        });
+        cx.run_until_parked();
+        cx.read(|cx| {
+            assert!(!project_panel.read(cx).active);
+            assert!(!outline_panel.read(cx).active);
+            assert!(other_panel.read(cx).active);
+        });
     }
 }
