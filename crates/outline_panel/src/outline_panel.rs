@@ -52,8 +52,8 @@ use theme::{Appearance, GlobalTheme, SyntaxTheme};
 use theme_settings::ThemeSettings;
 use ui::{
     ContextMenu, FluentBuilder, HighlightedLabel, IconButton, IconButtonShape, IndentGuideColors,
-    IndentGuideLayout, KeyBinding, ListItem, PopoverMenu, ScrollAxes, Scrollbars, StickyCandidate,
-    Tab, TintColor, Tooltip, WithScrollbar, prelude::*,
+    IndentGuideLayout, KeyBinding, ListItem, PopoverMenu, PopoverMenuHandle, ScrollAxes,
+    Scrollbars, StickyCandidate, Tab, TintColor, Tooltip, WithScrollbar, prelude::*,
 };
 use util::{RangeExt, ResultExt, TryFutureExt, debug_panic, rel_path::RelPath};
 use workspace::{
@@ -194,6 +194,8 @@ pub struct OutlinePanel {
     hide_symbols_override: Option<bool>,
     sort_mode: OutlineSortMode,
     sticky_items_count: usize,
+    is_hovered: bool,
+    options_menu_handle: PopoverMenuHandle<ContextMenu>,
 }
 
 #[derive(Debug)]
@@ -1131,6 +1133,11 @@ impl OutlinePanel {
                     }
                 },
             );
+            let filter_focus_handle = filter_editor.focus_handle(cx);
+            let filter_focus_in_subscription =
+                cx.on_focus(&filter_focus_handle, window, |_, _, cx| cx.notify());
+            let filter_focus_out_subscription =
+                cx.on_blur(&filter_focus_handle, window, |_, _, cx| cx.notify());
 
             let focus_handle = cx.focus_handle();
             let focus_subscription = cx.on_focus(&focus_handle, window, Self::focus_in);
@@ -1342,11 +1349,15 @@ impl OutlinePanel {
                     focus_subscription,
                     workspace_subscription,
                     filter_update_subscription,
+                    filter_focus_in_subscription,
+                    filter_focus_out_subscription,
                 ],
                 outline_children_cache: HashMap::default(),
                 hide_symbols_override: None,
                 sort_mode: serialized.map(|s| s.sort_mode).unwrap_or_default(),
                 sticky_items_count: 0,
+                is_hovered: false,
+                options_menu_handle: PopoverMenuHandle::default(),
             };
             if let Some((item, editor)) = workspace_active_editor(workspace, cx) {
                 outline_panel.replace_active_editor(item, editor, window, cx);
@@ -6243,6 +6254,13 @@ impl OutlinePanel {
         v_flex().w_full().flex_1().overflow_hidden().child(contents)
     }
 
+    fn should_show_filter_footer(&self, window: &Window, cx: &App) -> bool {
+        self.is_hovered
+            || self.query(cx).is_some()
+            || self.filter_editor.focus_handle(cx).is_focused(window)
+            || self.options_menu_handle.is_deployed()
+    }
+
     fn render_filter_footer(
         &mut self,
         pinned: bool,
@@ -6282,7 +6300,9 @@ impl OutlinePanel {
             let focus_handle = self.focus_handle.clone();
 
             let options_menu = PopoverMenu::new("outline-sort-menu")
-                .anchor(PopoverAnchor::TopRight)
+                .with_handle(self.options_menu_handle.clone())
+                .anchor(PopoverAnchor::BottomRight)
+                .attach(PopoverAnchor::TopRight)
                 .menu(move |window, cx| {
                     let focus_handle = focus_handle.clone();
                     Some(ContextMenu::build(window, cx, move |menu, _, _| {
@@ -6342,12 +6362,13 @@ impl OutlinePanel {
                 );
 
             return h_flex()
+                .flex_none()
                 .px_2()
                 .h(Tab::container_height(cx))
                 .gap_1()
                 .items_center()
                 .justify_between()
-                .border_b_1()
+                .border_t_1()
                 .border_color(colors.border_variant)
                 .child(
                     h_flex()
@@ -6428,10 +6449,11 @@ impl OutlinePanel {
         }
 
         h_flex()
+            .flex_none()
             .p_2()
             .h(Tab::container_height(cx))
             .justify_between()
-            .border_b_1()
+            .border_t_1()
             .border_color(cx.theme().colors().border)
             .child(
                 h_flex()
@@ -6599,6 +6621,9 @@ impl Panel for OutlinePanel {
                 .update_in(cx, |outline_panel, window, cx| {
                     let old_active = outline_panel.active;
                     outline_panel.active = active;
+                    if !active {
+                        outline_panel.is_hovered = false;
+                    }
                     if old_active != active {
                         outline_panel.lsp_outline_refresh_task = Task::ready(());
                         outline_panel.outline_fetch_tasks.clear();
@@ -6670,12 +6695,19 @@ impl Render for OutlinePanel {
         };
 
         let search_query_text = search_query.map(|sq| sq.query.to_string());
+        let show_filter_footer = self.should_show_filter_footer(window, cx);
 
         v_flex()
             .id("outline-panel")
             .size_full()
             .overflow_hidden()
             .relative()
+            .on_hover(cx.listener(|outline_panel, hovered, _, cx| {
+                if outline_panel.is_hovered != *hovered {
+                    outline_panel.is_hovered = *hovered;
+                    cx.notify();
+                }
+            }))
             .key_context(self.dispatch_context(window, cx))
             .on_action(cx.listener(Self::open_selected_entry))
             .on_action(cx.listener(Self::cancel))
@@ -6728,7 +6760,6 @@ impl Render for OutlinePanel {
                 }),
             )
             .track_focus(&self.focus_handle)
-            .child(self.render_filter_footer(pinned, window, cx))
             .when_some(search_query_text, |outline_panel, query_text| {
                 outline_panel.child(
                     h_flex()
@@ -6743,6 +6774,9 @@ impl Render for OutlinePanel {
                 )
             })
             .child(self.render_main_contents(query, show_indent_guides, indent_size, window, cx))
+            .when(show_filter_footer, |outline_panel| {
+                outline_panel.child(self.render_filter_footer(pinned, window, cx))
+            })
     }
 }
 
@@ -15860,6 +15894,68 @@ outline: (anonymous struct)
 outline: } g_anon_var"
                 )
             );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_outline_panel_filter_bar_visibility(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(path!("/root"), json!({ "main.rs": "fn alpha() {}\n" }))
+            .await;
+
+        let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+        let (window, workspace) = add_outline_panel(&project, cx).await;
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        let outline_panel = outline_panel(&workspace, cx);
+        outline_panel.update_in(cx, |panel, window, cx| {
+            panel.set_active(true, window, cx);
+        });
+        cx.run_until_parked();
+
+        // Hidden by default when unfocused, unhovered, and query is empty.
+        outline_panel.update_in(cx, |panel, window, cx| {
+            panel.focus_handle.focus(window, cx);
+            assert!(!panel.should_show_filter_footer(window, cx));
+        });
+
+        // Visible while hovered, hidden again once unhovered.
+        outline_panel.update_in(cx, |panel, window, cx| {
+            panel.is_hovered = true;
+            assert!(panel.should_show_filter_footer(window, cx));
+            panel.is_hovered = false;
+            assert!(!panel.should_show_filter_footer(window, cx));
+        });
+
+        // Visible while filter editor has focus.
+        outline_panel.update_in(cx, |panel, window, cx| {
+            panel.filter_editor.focus_handle(cx).focus(window, cx);
+            assert!(panel.should_show_filter_footer(window, cx));
+            panel.focus_handle.focus(window, cx);
+            assert!(!panel.should_show_filter_footer(window, cx));
+        });
+
+        // Stays visible while filter query is non-empty even when unhovered and unfocused.
+        outline_panel.update_in(cx, |panel, window, cx| {
+            panel.filter_editor.update(cx, |editor, cx| {
+                editor.set_text("alpha", window, cx);
+            });
+            assert!(panel.should_show_filter_footer(window, cx));
+            panel.filter_editor.update(cx, |editor, cx| {
+                editor.set_text("", window, cx);
+            });
+            assert!(!panel.should_show_filter_footer(window, cx));
+        });
+
+        // Deactivating clears hover state so reopening does not leave the bar stuck visible.
+        outline_panel.update_in(cx, |panel, window, cx| {
+            panel.is_hovered = true;
+            panel.set_active(false, window, cx);
+        });
+        cx.run_until_parked();
+        outline_panel.update_in(cx, |panel, window, cx| {
+            assert!(!panel.is_hovered);
+            assert!(!panel.should_show_filter_footer(window, cx));
         });
     }
 }
