@@ -28,7 +28,7 @@ use std::{
     ops::Range,
     sync::Arc,
 };
-use ui::{CommonAnimationExt, Divider, IconButtonShape, KeyBinding, Tooltip, prelude::*};
+use ui::{CommonAnimationExt, DiffStat, Divider, IconButtonShape, KeyBinding, Tooltip, prelude::*};
 use util::{ResultExt, truncate_and_trailoff};
 use workspace::{
     Item, ItemHandle, ItemNavHistory, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView,
@@ -689,10 +689,53 @@ impl Item for AgentDiffPane {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ReviewStats {
+    file_count: usize,
+    hunk_count: usize,
+    added_lines: usize,
+    removed_lines: usize,
+}
+
+impl AgentDiffPane {
+    fn review_stats(&self, cx: &App) -> ReviewStats {
+        let multibuffer = self.multibuffer.read(cx);
+        let mut buffer_ids = HashSet::default();
+        for buffer in multibuffer.all_buffers_iter() {
+            buffer_ids.insert(buffer.read(cx).remote_id());
+        }
+        let snapshot = multibuffer.snapshot(cx);
+        let mut added_lines = 0usize;
+        let mut removed_lines = 0usize;
+        for buffer_id in &buffer_ids {
+            if let Some(diff) = snapshot.diff_for_buffer_id(*buffer_id) {
+                let (added, removed) = diff.changed_row_counts();
+                added_lines += added as usize;
+                removed_lines += removed as usize;
+            }
+        }
+        let hunk_count = snapshot.diff_hunks().count();
+        ReviewStats {
+            file_count: buffer_ids.len(),
+            hunk_count,
+            added_lines,
+            removed_lines,
+        }
+    }
+}
+
 impl Render for AgentDiffPane {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_empty = self.multibuffer.read(cx).is_empty();
         let focus_handle = &self.focus_handle;
+        let stats = if is_empty {
+            ReviewStats::default()
+        } else {
+            self.review_stats(cx)
+        };
+        let has_pending_edit_tool_use = self.thread.read(cx).has_pending_edit_tool_calls();
+        let editor_focus_handle = self.editor.focus_handle(cx);
+        let colors = cx.theme().colors();
 
         div()
             .track_focus(focus_handle)
@@ -704,10 +747,10 @@ impl Render for AgentDiffPane {
             // Only paint the background for the empty state. When the diff editor
             // is shown it already paints `editor_background`; painting it again
             // here double-composites into a darker patch on transparent windows.
-            .when(is_empty, |el| el.bg(cx.theme().colors().editor_background))
+            .when(is_empty, |el| el.bg(colors.editor_background))
             .flex()
-            .items_center()
-            .justify_center()
+            .flex_col()
+            .when(is_empty, |el| el.items_center().justify_center())
             .size_full()
             .when(is_empty, |el| {
                 el.child(
@@ -735,7 +778,169 @@ impl Render for AgentDiffPane {
                         ),
                 )
             })
-            .when(!is_empty, |el| el.child(self.editor.clone()))
+            .when(!is_empty, |el| {
+                let files_label = if stats.file_count == 1 {
+                    "1 file".to_string()
+                } else {
+                    format!("{} files", stats.file_count)
+                };
+                let hunks_label = if stats.hunk_count == 1 {
+                    "1 hunk remaining".to_string()
+                } else {
+                    format!("{} hunks remaining", stats.hunk_count)
+                };
+                el.child(div().flex_1().min_h_0().w_full().child(self.editor.clone()))
+                    .child(
+                        h_flex()
+                            .id("agent-diff-review-summary-bar")
+                            .w_full()
+                            .h(px(34.))
+                            .flex_none()
+                            .px(px(12.))
+                            .gap(px(10.))
+                            .items_center()
+                            .justify_between()
+                            .bg(colors.elevated_surface_background)
+                            .border_t_1()
+                            .border_color(colors.border_variant)
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        Icon::new(IconName::FileDiff)
+                                            .size(IconSize::Small)
+                                            .color(Color::Muted),
+                                    )
+                                    .child(
+                                        Label::new(files_label)
+                                            .size(LabelSize::Small)
+                                            .color(Color::Default),
+                                    )
+                                    .when(
+                                        stats.added_lines > 0 || stats.removed_lines > 0,
+                                        |row| {
+                                            row.child(DiffStat::new(
+                                                "agent-diff-summary-stat",
+                                                stats.added_lines,
+                                                stats.removed_lines,
+                                            ))
+                                        },
+                                    )
+                                    .when(stats.hunk_count > 0, |row| {
+                                        row.child(Divider::vertical()).child(
+                                            Label::new(hunks_label)
+                                                .size(LabelSize::Small)
+                                                .color(Color::Muted),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .when(has_pending_edit_tool_use, |row| {
+                                        row.child(
+                                            h_flex()
+                                                .gap(px(4.))
+                                                .items_center()
+                                                .child(
+                                                    Icon::new(IconName::LoadCircle)
+                                                        .size(IconSize::Small)
+                                                        .color(Color::Accent)
+                                                        .with_rotate_animation(3),
+                                                )
+                                                .child(
+                                                    Label::new("Generating…")
+                                                        .size(LabelSize::Small)
+                                                        .color(Color::Muted),
+                                                ),
+                                        )
+                                    })
+                                    .when(!has_pending_edit_tool_use, |row| {
+                                        row.child(
+                                            IconButton::new(
+                                                "summary-prev-hunk",
+                                                IconName::ArrowUp,
+                                            )
+                                            .icon_size(IconSize::Small)
+                                            .tooltip(Tooltip::for_action_title_in(
+                                                "Previous Hunk",
+                                                &GoToPreviousHunk,
+                                                &editor_focus_handle,
+                                            ))
+                                            .on_click({
+                                                let editor_focus_handle =
+                                                    editor_focus_handle.clone();
+                                                move |_, window, cx| {
+                                                    editor_focus_handle.dispatch_action(
+                                                        &GoToPreviousHunk,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            }),
+                                        )
+                                        .child(
+                                            IconButton::new(
+                                                "summary-next-hunk",
+                                                IconName::ArrowDown,
+                                            )
+                                            .icon_size(IconSize::Small)
+                                            .tooltip(Tooltip::for_action_title_in(
+                                                "Next Hunk",
+                                                &GoToHunk,
+                                                &editor_focus_handle,
+                                            ))
+                                            .on_click({
+                                                let editor_focus_handle =
+                                                    editor_focus_handle.clone();
+                                                move |_, window, cx| {
+                                                    editor_focus_handle.dispatch_action(
+                                                        &GoToHunk,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            }),
+                                        )
+                                        .child(Divider::vertical())
+                                        .child(
+                                            Button::new("summary-reject-all", "Reject All")
+                                                .style(ButtonStyle::Subtle)
+                                                .size(ButtonSize::Compact)
+                                                .key_binding(
+                                                    KeyBinding::for_action_in(
+                                                        &RejectAll,
+                                                        focus_handle,
+                                                        cx,
+                                                    )
+                                                    .map(|kb| kb.size(rems_from_px(11_f32))),
+                                                )
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.reject_all(&RejectAll, window, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("summary-keep-all", "Keep All")
+                                                .style(ButtonStyle::Filled)
+                                                .size(ButtonSize::Compact)
+                                                .key_binding(
+                                                    KeyBinding::for_action_in(
+                                                        &KeepAll,
+                                                        focus_handle,
+                                                        cx,
+                                                    )
+                                                    .map(|kb| kb.size(rems_from_px(11_f32))),
+                                                )
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.keep_all(&KeepAll, window, cx);
+                                                })),
+                                        )
+                                    }),
+                            ),
+                    )
+            })
     }
 }
 
@@ -1227,12 +1432,52 @@ impl Render for AgentDiffToolbar {
                 }
 
                 let focus_handle = agent_diff.focus_handle(cx);
+                let editor_focus_handle = agent_diff.read(cx).editor.focus_handle(cx);
 
                 h_group_xl()
                     .my_neg_1()
                     .py_1()
                     .items_center()
                     .flex_wrap()
+                    .child(
+                        h_flex()
+                            .child(
+                                IconButton::new("pane-hunk-up", IconName::ArrowUp)
+                                    .icon_size(IconSize::Small)
+                                    .tooltip(Tooltip::for_action_title_in(
+                                        "Previous Hunk",
+                                        &GoToPreviousHunk,
+                                        &editor_focus_handle,
+                                    ))
+                                    .on_click({
+                                        let editor_focus_handle = editor_focus_handle.clone();
+                                        move |_, window, cx| {
+                                            editor_focus_handle.dispatch_action(
+                                                &GoToPreviousHunk,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    }),
+                            )
+                            .child(
+                                IconButton::new("pane-hunk-down", IconName::ArrowDown)
+                                    .icon_size(IconSize::Small)
+                                    .tooltip(Tooltip::for_action_title_in(
+                                        "Next Hunk",
+                                        &GoToHunk,
+                                        &editor_focus_handle,
+                                    ))
+                                    .on_click({
+                                        let editor_focus_handle = editor_focus_handle.clone();
+                                        move |_, window, cx| {
+                                            editor_focus_handle
+                                                .dispatch_action(&GoToHunk, window, cx);
+                                        }
+                                    }),
+                            ),
+                    )
+                    .child(Divider::vertical())
                     .child(
                         h_group_sm()
                             .child(

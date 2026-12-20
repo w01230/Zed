@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Fast local macOS packaging script using Zed's built-in `release-fast` profile
+# (`opt-level = 3`, `lto = false`, `codegen-units = 16`) with runtime Metal shaders.
+# Use this for rapid UI/feature iteration (~3-5 min incremental); run full `--release`
+# only when producing the final ThinLTO deliverable.
+
+repo_root="$(cd "$(dirname "$0")/.." && pwd)"
+cd "${repo_root}"
+
+export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+export MACOSX_DEPLOYMENT_TARGET="12.0"
+export CXXFLAGS="-stdlib=libc++"
+export ZED_BUNDLE="true"
+export ZED_RELEASE_CHANNEL="${ZED_RELEASE_CHANNEL:-stable}"
+
+# Ensure RustEmbed picks up any edits under assets/ and crates/grammars/src/
+# without forcing unnecessary full-workspace recompiles when unchanged.
+if [[ "${1:-}" == "--touch-assets" ]] || [[ -n "$(find assets -newer crates/assets/src/assets.rs -print -quit 2>/dev/null)" ]]; then
+    touch crates/assets/src/assets.rs
+fi
+if [[ "${1:-}" == "--touch-assets" ]] || [[ -n "$(find crates/grammars/src ! -path crates/grammars/src/grammars.rs -newer crates/grammars/src/grammars.rs -print -quit 2>/dev/null)" ]]; then
+    touch crates/grammars/src/grammars.rs
+fi
+
+echo "==> Building zed (profile: release-fast, runtime_shaders)..."
+cargo build \
+    --profile release-fast \
+    --package zed \
+    --bin zed \
+    --features gpui_platform/runtime_shaders
+
+bundle_dir="target/release-fast/bundle/osx"
+app_path="${bundle_dir}/Zed.app"
+release_app_path="target/release/bundle/osx/Zed.app"
+
+mkdir -p "${bundle_dir}"
+
+if [[ ! -d "${app_path}" ]]; then
+    if [[ -d "${release_app_path}" ]]; then
+        echo "==> Bootstrapping bundle skeleton from ${release_app_path}..."
+        ditto "${release_app_path}" "${app_path}"
+    else
+        echo "==> Building cli and creating bundle skeleton..."
+        cargo build --profile release-fast --package cli --bin cli
+        mkdir -p "${app_path}/Contents/MacOS" "${app_path}/Contents/Resources"
+        cp "target/release-fast/cli" "${app_path}/Contents/MacOS/cli"
+        strip -x "${app_path}/Contents/MacOS/cli"
+        cp crates/zed/resources/app-icon.icns "${app_path}/Contents/Resources/Zed.icns" 2>/dev/null || true
+    fi
+fi
+
+if [[ ! -f "${app_path}/Contents/MacOS/cli" ]]; then
+    echo "==> Building cli (profile: release-fast)..."
+    cargo build --profile release-fast --package cli --bin cli
+    cp "target/release-fast/cli" "${app_path}/Contents/MacOS/cli"
+    strip -x "${app_path}/Contents/MacOS/cli"
+fi
+
+echo "==> Installing and stripping zed binary..."
+cp "target/release-fast/zed" "${app_path}/Contents/MacOS/zed"
+strip -x "${app_path}/Contents/MacOS/zed"
+
+sed '/com.apple.developer.associated-domains/,+1d' crates/zed/resources/zed.entitlements \
+    > "${app_path}/Contents/Resources/zed.entitlements"
+
+echo "==> Ad-hoc signing ${app_path}..."
+codesign --force --deep \
+    --entitlements "${app_path}/Contents/Resources/zed.entitlements" \
+    --sign - \
+    "${app_path}" -v
+codesign --verify --deep --strict "${app_path}"
+
+echo "==> Done:"
+ls -lh "${app_path}/Contents/MacOS/zed"
+du -sh "${app_path}"

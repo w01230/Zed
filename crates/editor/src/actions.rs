@@ -443,6 +443,8 @@ actions!(
         BlameHover,
         /// Cancels the current operation.
         Cancel,
+        /// Closes the inline peek widget.
+        ClosePeek,
         /// Cancels the running flycheck operation.
         CancelFlycheck,
         /// Cancels pending language server work.
@@ -724,6 +726,16 @@ actions!(
         NewlineBelow,
         /// Navigates to the next edit prediction.
         NextEditPrediction,
+        /// Navigates to the next result in the active peek widget.
+        NextPeekResult,
+        /// Navigates to the previous result in the active peek widget.
+        PrevPeekResult,
+        /// Peeks the definition of the symbol at cursor inline.
+        PeekDefinition,
+        /// Peeks all references to the symbol at cursor inline.
+        PeekReferences,
+        /// Peeks the type definition of the symbol at cursor inline.
+        PeekTypeDefinition,
         /// Scrolls to the next screen.
         NextScreen,
         /// Goes to the next snippet tabstop if one exists.

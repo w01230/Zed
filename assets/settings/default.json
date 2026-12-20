@@ -894,7 +894,7 @@
     // Where to dock the project panel. Can be 'left' or 'right'.
     "dock": "right",
     // Spacing between worktree entries in the project panel. Can be 'comfortable' or 'standard'.
-    "entry_spacing": "comfortable",
+    "entry_spacing": "standard",
     // Whether to show file icons in the project panel.
     "file_icons": true,
     // What to show for directories in the project panel.
@@ -905,11 +905,11 @@
     //   "chevron"
     // 3. A disclosure chevron followed by a folder icon, with no chevron on empty folders in local projects:
     //   "both"
-    "folder_indicator": "icon",
+    "folder_indicator": "both",
     // Whether to show the git status in the project panel.
     "git_status": true,
     // Amount of indentation for nested items.
-    "indent_size": 20,
+    "indent_size": 14,
     // Whether to reveal it in the project panel automatically,
     // when a corresponding project entry becomes active.
     // Gitignored entries are never auto revealed.
@@ -1031,11 +1031,11 @@
     //   "chevron"
     // 3. A disclosure chevron followed by a folder icon:
     //   "both"
-    "folder_indicator": "icon",
+    "folder_indicator": "both",
     // Whether to show the git status in the outline panel.
     "git_status": true,
     // Amount of indentation for nested items.
-    "indent_size": 20,
+    "indent_size": 14,
     // Whether to reveal it in the outline panel automatically,
     // when a corresponding outline entry becomes active.
     // Gitignored entries are never auto revealed.
@@ -2487,6 +2487,7 @@
     "C": {
       "use_on_type_format": false,
       "document_symbols": "on",
+      "semantic_tokens": "combined",
       "prettier": {
         "allowed": false,
       },
@@ -2494,6 +2495,7 @@
     "C++": {
       "use_on_type_format": false,
       "document_symbols": "on",
+      "semantic_tokens": "combined",
       "prettier": {
         "allowed": false,
       },

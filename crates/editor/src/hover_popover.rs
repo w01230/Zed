@@ -1,6 +1,6 @@
 use crate::{
     Anchor, AnchorRangeExt, DisplayPoint, DisplayRow, Editor, EditorSettings, EditorSnapshot,
-    GlobalDiagnosticRenderer, HighlightKey, Hover,
+    GlobalDiagnosticRenderer, GoToDefinition, HighlightKey, Hover, SelectMode, SelectionEffects,
     display_map::{ToDisplayPoint, is_invisible},
     editor_settings::EditorSettingsScrollbarProxy,
     hover_links::{InlayHighlight, RangeInEditor},
@@ -27,7 +27,7 @@ use std::{
 use std::{ops::Range, sync::Arc, time::Duration};
 use std::{path::PathBuf, rc::Rc};
 use theme_settings::ThemeSettings;
-use ui::{CopyButton, Scrollbars, WithScrollbar, prelude::*, theme_is_transparent};
+use ui::{CopyButton, Scrollbars, Tooltip, WithScrollbar, prelude::*, theme_is_transparent};
 use url::Url;
 use util::TryFutureExt;
 use workspace::{OpenOptions, OpenVisible, Workspace};
@@ -1324,6 +1324,7 @@ impl HoverState {
         visible_rows: Range<DisplayRow>,
         max_size: Size<Pixels>,
         text_layout_details: &TextLayoutDetails,
+        can_show_quick_actions: bool,
         window: &mut Window,
         cx: &mut Context<Editor>,
     ) -> Option<(DisplayPoint, Vec<AnyElement>)> {
@@ -1386,8 +1387,18 @@ impl HoverState {
         if let Some(diagnostic_popover) = self.diagnostic_popover.as_ref() {
             elements.push(diagnostic_popover.render(max_size, window, cx));
         }
-        for info_popover in &mut self.info_popovers {
-            elements.push(info_popover.render(max_size, window, cx));
+        let last_actionable_index = can_show_quick_actions
+            .then(|| {
+                self.info_popovers.iter().rposition(|popover| {
+                    popover.debugger_hover.is_none()
+                        && popover.parsed_content.is_some()
+                        && matches!(popover.symbol_range, RangeInEditor::Text(_))
+                })
+            })
+            .flatten();
+        for (index, info_popover) in self.info_popovers.iter_mut().enumerate() {
+            let show_quick_actions = last_actionable_index == Some(index);
+            elements.push(info_popover.render(max_size, show_quick_actions, window, cx));
         }
 
         Some((point, elements))
@@ -1544,9 +1555,12 @@ impl InfoPopover {
     pub(crate) fn render(
         &mut self,
         max_size: Size<Pixels>,
+        show_quick_actions: bool,
         window: &mut Window,
         cx: &mut Context<Editor>,
     ) -> AnyElement {
+        const HOVER_ACTION_BAR_HEIGHT: Pixels = px(26.);
+
         let keyboard_grace = Rc::clone(&self.keyboard_grace);
         let this = cx.entity().downgrade();
         let this2 = this.clone();
@@ -1557,6 +1571,20 @@ impl InfoPopover {
         let debugger_content_width = debugger_hover
             .as_ref()
             .and_then(|view| view.read(cx).content_width(window, cx));
+        let hover_symbol_anchor = match &self.symbol_range {
+            RangeInEditor::Text(range) => Some(range.start),
+            RangeInEditor::Inlay(_) => None,
+        };
+        let show_action_bar = show_quick_actions
+            && !debugger_hover_only
+            && parsed_content.is_some()
+            && hover_symbol_anchor.is_some();
+        let copy_source = parsed_content
+            .as_ref()
+            .map(|markdown| markdown.read(cx).source().clone());
+        let border_variant = cx.theme().colors().border_variant;
+        let action_bar_bg = cx.theme().colors().surface_background.opacity(0.65);
+
         let scrollbars = if let Some(view_id) = debugger_hover.as_ref().map(Entity::entity_id) {
             Scrollbars::always_visible(ui::ScrollAxes::Both)
                 .id(("debugger-hover-scrollbar", view_id))
@@ -1573,7 +1601,10 @@ impl InfoPopover {
             .id("info_popover")
             .occlude()
             .elevation_2(cx)
-            .when(debugger_hover_only, |this| this.flex().flex_col())
+            .overflow_hidden()
+            .when(debugger_hover_only || show_action_bar, |this| {
+                this.flex().flex_col()
+            })
             .child(
                 canvas(
                     {
@@ -1589,6 +1620,7 @@ impl InfoPopover {
             // Prevent a mouse down/move on the popover from being propagated to the editor,
             // because that would dismiss the popover.
             .on_mouse_move({
+                let this = this.clone();
                 move |_, _, cx: &mut App| {
                     this.update(cx, |editor, _| {
                         editor.hover_state.closest_mouse_distance = Some(px(0.0));
@@ -1610,17 +1642,20 @@ impl InfoPopover {
             .when(
                 parsed_content.is_some() || debugger_hover.is_some(),
                 |this| {
+                    let content_max_height = if debugger_hover_only {
+                        (max_size.height - DEBUGGER_HOVER_HEADER_HEIGHT).max(Pixels::ZERO)
+                    } else if show_action_bar {
+                        (max_size.height - HOVER_ACTION_BAR_HEIGHT).max(Pixels::ZERO)
+                    } else {
+                        max_size.height
+                    };
                     this.child(
                         div()
                             .id("info-content-container")
                             .overflow_y_scroll()
                             .when(debugger_hover_only, |this| this.overflow_x_scroll())
                             .max_w(max_size.width)
-                            .max_h(if debugger_hover_only {
-                                (max_size.height - DEBUGGER_HOVER_HEADER_HEIGHT).max(Pixels::ZERO)
-                            } else {
-                                max_size.height
-                            })
+                            .max_h(content_max_height)
                             .when(debugger_hover_only, |this| {
                                 this.min_w(DEBUGGER_HOVER_MIN_WIDTH.min(max_size.width))
                             })
@@ -1646,7 +1681,7 @@ impl InfoPopover {
                                                 .code_block_renderer(
                                                     markdown::CodeBlockRenderer::Default {
                                                         copy_button_visibility:
-                                                            CopyButtonVisibility::Hidden,
+                                                            CopyButtonVisibility::VisibleOnHover,
                                                         wrap_button_visibility:
                                                             markdown::WrapButtonVisibility::Hidden,
                                                         border: false,
@@ -1678,6 +1713,130 @@ impl InfoPopover {
                     )
                 },
             )
+            .when(show_action_bar, |container| {
+                let Some(symbol_anchor) = hover_symbol_anchor else {
+                    return container;
+                };
+                let peek_editor = this.clone();
+                let goto_editor = this.clone();
+                let refs_editor = this;
+                container.child(
+                    h_flex()
+                        .id("hover-quick-actions")
+                        .w_full()
+                        .h(HOVER_ACTION_BAR_HEIGHT)
+                        .flex_none()
+                        .px(px(6.))
+                        .gap(px(4.))
+                        .items_center()
+                        .justify_between()
+                        .bg(action_bar_bg)
+                        .border_t_1()
+                        .border_color(border_variant)
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(2.))
+                                .child(
+                                    Button::new("hover-peek-definition", "Peek")
+                                        .style(ButtonStyle::Subtle)
+                                        .size(ButtonSize::Compact)
+                                        .label_size(LabelSize::XSmall)
+                                        .start_icon(
+                                            Icon::new(IconName::Eye)
+                                                .size(IconSize::XSmall)
+                                                .color(Color::Muted),
+                                        )
+                                        .tooltip(Tooltip::text("Peek Definition (Option+F12)"))
+                                        .on_click(move |_, window, cx| {
+                                            peek_editor
+                                                .update(cx, |editor, cx| {
+                                                    hide_hover(editor, cx);
+                                                    editor
+                                                        .peek_definition_at_anchor(
+                                                            symbol_anchor,
+                                                            window,
+                                                            cx,
+                                                        )
+                                                        .detach_and_log_err(cx);
+                                                })
+                                                .ok();
+                                        }),
+                                )
+                                .child(
+                                    Button::new("hover-goto-definition", "Definition")
+                                        .style(ButtonStyle::Subtle)
+                                        .size(ButtonSize::Compact)
+                                        .label_size(LabelSize::XSmall)
+                                        .start_icon(
+                                            Icon::new(IconName::ArrowUpRight)
+                                                .size(IconSize::XSmall)
+                                                .color(Color::Muted),
+                                        )
+                                        .tooltip(Tooltip::text("Go to Definition (F12)"))
+                                        .on_click(move |_, window, cx| {
+                                            goto_editor
+                                                .update(cx, |editor, cx| {
+                                                    hide_hover(editor, cx);
+                                                    editor.change_selections(
+                                                        SelectionEffects::no_scroll(),
+                                                        window,
+                                                        cx,
+                                                        |selections| {
+                                                            selections.clear_disjoint();
+                                                            selections.set_pending_anchor_range(
+                                                                symbol_anchor..symbol_anchor,
+                                                                SelectMode::Character,
+                                                            );
+                                                        },
+                                                    );
+                                                    editor
+                                                        .go_to_definition(
+                                                            &GoToDefinition::default(),
+                                                            window,
+                                                            cx,
+                                                        )
+                                                        .detach_and_log_err(cx);
+                                                })
+                                                .ok();
+                                        }),
+                                )
+                                .child(
+                                    Button::new("hover-peek-references", "References")
+                                        .style(ButtonStyle::Subtle)
+                                        .size(ButtonSize::Compact)
+                                        .label_size(LabelSize::XSmall)
+                                        .start_icon(
+                                            Icon::new(IconName::ListTree)
+                                                .size(IconSize::XSmall)
+                                                .color(Color::Muted),
+                                        )
+                                        .tooltip(Tooltip::text("Peek References (Shift+F12)"))
+                                        .on_click(move |_, window, cx| {
+                                            refs_editor
+                                                .update(cx, |editor, cx| {
+                                                    hide_hover(editor, cx);
+                                                    editor
+                                                        .peek_references_at_anchor(
+                                                            symbol_anchor,
+                                                            window,
+                                                            cx,
+                                                        )
+                                                        .detach_and_log_err(cx);
+                                                })
+                                                .ok();
+                                        }),
+                                ),
+                        )
+                        .when_some(copy_source, |row, source| {
+                            row.child(
+                                CopyButton::new("copy-hover-info", source)
+                                    .icon_size(IconSize::XSmall)
+                                    .tooltip_label("Copy Hover Documentation"),
+                            )
+                        }),
+                )
+            })
             .into_any_element()
     }
 

@@ -780,4 +780,10 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn test_cpp_semantic_token_rules_parse() {
+        let rules = super::semantic_token_rules();
+        assert!(rules.rules.len() >= 10);
+    }
 }

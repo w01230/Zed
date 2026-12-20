@@ -2734,7 +2734,7 @@ impl OutlinePanel {
         let name_color = match diagnostics {
             Some((DiagnosticSeverity::ERROR, _)) => Color::Custom(error_color),
             Some((DiagnosticSeverity::WARNING, _)) => Color::Custom(warning_color),
-            _ if is_active || is_container => Color::Default,
+            _ if is_active => Color::Default,
             _ => Color::Muted,
         };
 
@@ -2752,9 +2752,11 @@ impl OutlinePanel {
             .unwrap_or_default();
 
         let name_element = HighlightedLabel::new(display.name.clone(), adjusted_positions)
-            .size(LabelSize::Custom(rems_from_px(12.5_f32)))
+            .size(LabelSize::Default)
             .color(name_color)
-            .when(is_container, |label| label.weight(FontWeight::MEDIUM))
+            .when(is_active && is_container, |label| {
+                label.weight(FontWeight::MEDIUM)
+            })
             .when(outline.deprecated, |label| label.strikethrough())
             .single_line()
             .truncate();
@@ -2770,9 +2772,9 @@ impl OutlinePanel {
                 row.child(
                     div().min_w_0().flex_1().overflow_hidden().child(
                         Label::new(detail)
-                            .size(LabelSize::Custom(rems_from_px(11.5_f32)))
+                            .size(LabelSize::Small)
                             .color(Color::Muted)
-                            .alpha(0.72)
+                            .alpha(0.65)
                             .single_line()
                             .truncate(),
                     ),
@@ -2788,7 +2790,7 @@ impl OutlinePanel {
                 cx,
             )
         } else {
-            div().w(px(16.)).h(px(16.)).flex_none().into_any_element()
+            div().size(px(14.)).flex_none().into_any_element()
         };
 
         let symbol_icon_element = h_flex()
@@ -2798,7 +2800,7 @@ impl OutlinePanel {
             .justify_center()
             .child(
                 Icon::new(symbol_icon_name)
-                    .size(IconSize::Custom(rems_from_px(14_f32)))
+                    .size(IconSize::Custom(rems_from_px(15_f32)))
                     .color(Color::Custom(symbol_icon_color)),
             );
 
@@ -3235,7 +3237,23 @@ impl OutlinePanel {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let chevron = FileIcons::get_chevron_icon(is_expanded, cx)
-            .map(|path| Icon::from_path(path).color(color).into_any_element())
+            .map(|path| {
+                if cfg!(target_os = "macos") {
+                    h_flex()
+                        .size(px(14.))
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Icon::from_path(path)
+                                .size(IconSize::Custom(rems_from_px(12_f32)))
+                                .color(color),
+                        )
+                        .into_any_element()
+                } else {
+                    Icon::from_path(path).color(color).into_any_element()
+                }
+            })
             .unwrap_or_else(empty_icon);
         self.expand_collapse_icon(entry, is_expanded, chevron, cx)
     }
@@ -3391,15 +3409,18 @@ impl OutlinePanel {
         if cfg!(target_os = "macos") {
             let colors = cx.theme().colors();
             let hover_color = colors.ghost_element_hover;
-            let selected_bg = colors.ghost_element_selected;
-            let focused_ring = colors.border_focused.opacity(0.55);
+            let selected_bg = if is_focused {
+                colors.ghost_element_active
+            } else {
+                colors.ghost_element_selected
+            };
 
             return div()
                 .id(item_id.clone())
                 .w_full()
-                .px(px(6.))
+                .px(px(4.))
                 .py(px(0.5))
-                .text_ui_sm(cx)
+                .text_ui(cx)
                 .on_click({
                     let clicked_entry = rendered_entry.clone();
                     cx.listener(move |outline_panel, event: &gpui::ClickEvent, window, cx| {
@@ -3420,62 +3441,60 @@ impl OutlinePanel {
                 })
                 .cursor_pointer()
                 .child(
-                    div()
+                    h_flex()
+                        .id(item_id)
                         .w_full()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(gpui::transparent_black())
-                        .when(is_active, |pill| {
-                            pill.bg(selected_bg).when(is_focused, |pill| {
-                                pill.border_color(focused_ring)
-                            })
-                        })
+                        .h(px(22.))
+                        .pl(px(6.) + px(depth as f32 * settings.indent_size))
+                        .pr(px(6.))
+                        .gap(px(5.))
+                        .items_center()
+                        .justify_between()
+                        .rounded(px(4.))
+                        .when(is_active, |pill| pill.bg(selected_bg))
                         .when(!is_active, |pill| {
                             pill.hover(move |style| style.bg(hover_color))
                         })
+                        .when_some(tooltip, |pill, tooltip_fn| pill.tooltip(tooltip_fn))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(
+                                move |outline_panel, event: &MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    outline_panel.deploy_context_menu(
+                                        event.position,
+                                        rendered_entry.clone(),
+                                        window,
+                                        cx,
+                                    )
+                                },
+                            ),
+                        )
                         .child(
-                            ListItem::new(item_id)
-                                .selectable(false)
-                                .indent_level(depth)
-                                .indent_step_size(px(settings.indent_size))
-                                .end_slot::<AnyElement>(end_slot)
-                                .when_some(tooltip, |item, tooltip_fn| item.tooltip(tooltip_fn))
+                            h_flex()
+                                .min_w_0()
+                                .flex_1()
+                                .items_center()
+                                .gap(px(5.))
+                                .overflow_hidden()
                                 .child(
                                     h_flex()
-                                        .w_full()
-                                        .min_w_0()
-                                        .h(px(22.))
+                                        .flex_none()
                                         .items_center()
-                                        .gap(px(5.))
-                                        .child(
-                                            h_flex()
-                                                .flex_none()
-                                                .items_center()
-                                                .justify_center()
-                                                .child(icon_element),
-                                        )
-                                        .child(
-                                            h_flex()
-                                                .min_w_0()
-                                                .flex_1()
-                                                .items_center()
-                                                .overflow_hidden()
-                                                .child(label_element)
-                                                .when(is_deleted, |this| this.line_through()),
-                                        ),
+                                        .justify_center()
+                                        .child(icon_element),
                                 )
-                                .on_secondary_mouse_down(cx.listener(
-                                    move |outline_panel, event: &MouseDownEvent, window, cx| {
-                                        cx.stop_propagation();
-                                        outline_panel.deploy_context_menu(
-                                            event.position,
-                                            rendered_entry.clone(),
-                                            window,
-                                            cx,
-                                        )
-                                    },
-                                )),
-                        ),
+                                .child(
+                                    h_flex()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .items_center()
+                                        .overflow_hidden()
+                                        .child(label_element)
+                                        .when(is_deleted, |this| this.line_through()),
+                                ),
+                        )
+                        .children(end_slot),
                 );
         }
 
@@ -6056,7 +6075,7 @@ impl OutlinePanel {
                     ItemsDisplayMode::Outline => None,
                 };
                 let indent_guide_left_offset = if is_macos {
-                    ui::LIST_ITEM_INDENT_GUIDE_LEFT_OFFSET + px(6.)
+                    px(17.)
                 } else {
                     ui::LIST_ITEM_INDENT_GUIDE_LEFT_OFFSET
                 };
@@ -6258,22 +6277,26 @@ impl OutlinePanel {
             });
 
             let colors = cx.theme().colors();
-            let filter_focused = self.filter_editor.focus_handle(cx).is_focused(window);
             let follow_cursor = OutlinePanelSettings::get_global(cx).auto_reveal_entries;
             let sort_mode = self.sort_mode;
             let focus_handle = self.focus_handle.clone();
-            let outline_count = self
-                .cached_entries
-                .iter()
-                .filter(|entry| matches!(entry.entry, PanelEntry::Outline(OutlineEntry::Outline(_))))
-                .count();
 
-            let sort_menu = PopoverMenu::new("outline-sort-menu")
+            let options_menu = PopoverMenu::new("outline-sort-menu")
                 .anchor(PopoverAnchor::TopRight)
                 .menu(move |window, cx| {
                     let focus_handle = focus_handle.clone();
                     Some(ContextMenu::build(window, cx, move |menu, _, _| {
                         menu.context(focus_handle)
+                            .toggleable_entry(
+                                "Follow Cursor",
+                                follow_cursor,
+                                ui::IconPosition::Start,
+                                Some(Box::new(ToggleFollowCursor)),
+                                |window, cx| {
+                                    window.dispatch_action(Box::new(ToggleFollowCursor), cx);
+                                },
+                            )
+                            .separator()
                             .toggleable_entry(
                                 "Sort by Position",
                                 sort_mode == OutlineSortMode::Position,
@@ -6301,6 +6324,9 @@ impl OutlinePanel {
                                     window.dispatch_action(Box::new(SortByKind), cx);
                                 },
                             )
+                            .separator()
+                            .action("Collapse All", Box::new(CollapseAllEntries))
+                            .action("Expand All", Box::new(ExpandAllEntries))
                     }))
                 })
                 .trigger_with_tooltip(
@@ -6312,192 +6338,92 @@ impl OutlinePanel {
                         } else {
                             Color::Accent
                         }),
-                    Tooltip::text(format!("Sort Outline ({})", sort_mode.label())),
+                    Tooltip::text(format!("Outline Options ({})", sort_mode.label())),
                 );
 
-            return v_flex()
-                .w_full()
+            return h_flex()
+                .px_2()
+                .h(Tab::container_height(cx))
+                .gap_1()
+                .items_center()
+                .justify_between()
                 .border_b_1()
-                .border_color(colors.border_variant.opacity(0.75))
+                .border_color(colors.border_variant)
                 .child(
                     h_flex()
-                        .h(px(28.))
-                        .px(px(10.))
-                        .justify_between()
+                        .min_w_0()
+                        .flex_1()
                         .items_center()
+                        .gap_1p5()
                         .child(
-                            h_flex()
-                                .gap(px(6.))
-                                .items_center()
-                                .child(
-                                    Label::new("OUTLINE")
-                                        .size(LabelSize::Custom(rems_from_px(10.5_f32)))
-                                        .weight(FontWeight::SEMIBOLD)
-                                        .color(Color::Muted),
-                                )
-                                .when(outline_count > 0, |row| {
-                                    row.child(
-                                        div()
-                                            .px(px(5.))
-                                            .py(px(0.5))
-                                            .rounded_full()
-                                            .bg(colors.element_background.opacity(0.7))
-                                            .child(
-                                                Label::new(outline_count.to_string())
-                                                    .size(LabelSize::Custom(rems_from_px(10.0_f32)))
-                                                    .color(Color::Muted),
-                                            ),
-                                    )
-                                }),
+                            Icon::new(IconName::MagnifyingGlass)
+                                .size(IconSize::Small)
+                                .color(Color::Muted),
                         )
                         .child(
-                            h_flex()
-                                .gap(px(2.))
-                                .items_center()
-                                .child(
-                                    IconButton::new("follow_cursor_button", IconName::Crosshair)
-                                        .shape(IconButtonShape::Square)
-                                        .icon_size(IconSize::Small)
-                                        .toggle_state(follow_cursor)
-                                        .selected_style(ButtonStyle::Tinted(TintColor::Accent))
-                                        .tooltip(Tooltip::text(if follow_cursor {
-                                            "Follow Cursor: On"
-                                        } else {
-                                            "Follow Cursor: Off"
-                                        }))
-                                        .on_click(cx.listener(|outline_panel, _, window, cx| {
-                                            outline_panel.toggle_follow_cursor(
-                                                &ToggleFollowCursor,
-                                                window,
-                                                cx,
-                                            );
-                                        })),
-                                )
-                                .child(sort_menu)
-                                .child(
-                                    IconButton::new("collapse_all_outline", IconName::ListCollapse)
-                                        .shape(IconButtonShape::Square)
-                                        .icon_size(IconSize::Small)
-                                        .icon_color(Color::Muted)
-                                        .tooltip(Tooltip::for_action_title_in(
-                                            "Collapse All",
-                                            &CollapseAllEntries,
-                                            &self.focus_handle,
-                                        ))
-                                        .on_click(cx.listener(|outline_panel, _, window, cx| {
-                                            outline_panel.collapse_all_entries(
-                                                &CollapseAllEntries,
-                                                window,
-                                                cx,
-                                            );
-                                        })),
-                                )
-                                .child(
-                                    IconButton::new("expand_all_outline", IconName::ExpandVertical)
-                                        .shape(IconButtonShape::Square)
-                                        .icon_size(IconSize::Small)
-                                        .icon_color(Color::Muted)
-                                        .tooltip(Tooltip::for_action_title_in(
-                                            "Expand All",
-                                            &ExpandAllEntries,
-                                            &self.focus_handle,
-                                        ))
-                                        .on_click(cx.listener(|outline_panel, _, window, cx| {
-                                            outline_panel.expand_all_entries(
-                                                &ExpandAllEntries,
-                                                window,
-                                                cx,
-                                            );
-                                        })),
-                                )
-                                .when(show_symbols_toggle, |this| {
-                                    this.child(
-                                        IconButton::new("toggle_symbols", hide_symbols_icon)
-                                            .shape(IconButtonShape::Square)
-                                            .icon_size(IconSize::Small)
-                                            .toggle_state(!hide_symbols)
-                                            .tooltip(Tooltip::for_action_title_in(
-                                                hide_symbols_tooltip,
-                                                &ToggleSymbols,
-                                                &self.focus_handle,
-                                            ))
-                                            .on_click(cx.listener(|outline_panel, _, window, cx| {
-                                                outline_panel.toggle_symbols(
-                                                    &ToggleSymbols,
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                })
-                                .child(
-                                    IconButton::new(pin_button_id, icon)
-                                        .shape(IconButtonShape::Square)
-                                        .icon_size(IconSize::Small)
-                                        .toggle_state(pinned)
-                                        .selected_style(ButtonStyle::Tinted(TintColor::Accent))
-                                        .tooltip(Tooltip::for_action_title_in(
-                                            icon_tooltip,
-                                            &ToggleActiveEditorPin,
-                                            &self.focus_handle,
-                                        ))
-                                        .on_click(cx.listener(|outline_panel, _, window, cx| {
-                                            outline_panel.toggle_active_editor_pin(
-                                                &ToggleActiveEditorPin,
-                                                window,
-                                                cx,
-                                            );
-                                        })),
-                                ),
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .text_ui_sm(cx)
+                                .child(self.filter_editor.clone()),
                         ),
                 )
                 .child(
-                    div().px(px(8.)).pb(px(6.)).pt(px(1.)).child(
-                        h_flex()
-                            .h(px(24.))
-                            .w_full()
-                            .px(px(6.))
-                            .gap(px(5.))
-                            .items_center()
-                            .rounded_md()
-                            .bg(colors.editor_background.opacity(0.65))
-                            .border_1()
-                            .border_color(if filter_focused {
-                                colors.border_focused
-                            } else {
-                                colors.border_variant
-                            })
-                            .child(
-                                Icon::new(IconName::MagnifyingGlass)
-                                    .size(IconSize::XSmall)
-                                    .color(Color::Muted),
+                    h_flex()
+                        .flex_none()
+                        .gap(px(2.))
+                        .items_center()
+                        .when(has_query, |this| {
+                            this.child(
+                                IconButton::new("clear_filter", IconName::Close)
+                                    .shape(IconButtonShape::Square)
+                                    .icon_size(IconSize::Small)
+                                    .icon_color(Color::Muted)
+                                    .tooltip(Tooltip::text("Clear Filter"))
+                                    .on_click(cx.listener(|outline_panel, _, window, cx| {
+                                        outline_panel.filter_editor.update(cx, |editor, cx| {
+                                            editor.set_text("", window, cx);
+                                        });
+                                        cx.notify();
+                                    })),
                             )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .text_ui_sm(cx)
-                                    .child(self.filter_editor.clone()),
+                        })
+                        .child(options_menu)
+                        .when(show_symbols_toggle, |this| {
+                            this.child(
+                                IconButton::new("toggle_symbols", hide_symbols_icon)
+                                    .shape(IconButtonShape::Square)
+                                    .icon_size(IconSize::Small)
+                                    .toggle_state(!hide_symbols)
+                                    .tooltip(Tooltip::for_action_title_in(
+                                        hide_symbols_tooltip,
+                                        &ToggleSymbols,
+                                        &self.focus_handle,
+                                    ))
+                                    .on_click(cx.listener(|outline_panel, _, window, cx| {
+                                        outline_panel.toggle_symbols(&ToggleSymbols, window, cx);
+                                    })),
                             )
-                            .when(has_query, |this| {
-                                this.child(
-                                    IconButton::new("clear_filter", IconName::Close)
-                                        .shape(IconButtonShape::Square)
-                                        .icon_size(IconSize::XSmall)
-                                        .icon_color(Color::Muted)
-                                        .tooltip(Tooltip::text("Clear Filter"))
-                                        .on_click(cx.listener(|outline_panel, _, window, cx| {
-                                            outline_panel.filter_editor.update(
-                                                cx,
-                                                |editor, cx| {
-                                                    editor.set_text("", window, cx);
-                                                },
-                                            );
-                                            cx.notify();
-                                        })),
-                                )
-                            }),
-                    ),
+                        })
+                        .child(
+                            IconButton::new(pin_button_id, icon)
+                                .shape(IconButtonShape::Square)
+                                .icon_size(IconSize::Small)
+                                .toggle_state(pinned)
+                                .selected_style(ButtonStyle::Tinted(TintColor::Accent))
+                                .tooltip(Tooltip::for_action_title_in(
+                                    icon_tooltip,
+                                    &ToggleActiveEditorPin,
+                                    &self.focus_handle,
+                                ))
+                                .on_click(cx.listener(|outline_panel, _, window, cx| {
+                                    outline_panel.toggle_active_editor_pin(
+                                        &ToggleActiveEditorPin,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        ),
                 );
         }
 
@@ -7379,99 +7305,52 @@ fn symbol_kind_sort_rank(kind: Option<SymbolKind>) -> u8 {
 }
 
 fn symbol_icon_and_color(kind: Option<SymbolKind>, cx: &App) -> (IconName, Hsla) {
-    let syntax = cx.theme().syntax();
     let colors = cx.theme().colors();
     let is_light = cx.theme().appearance() == Appearance::Light;
-    let syntax_color = |names: &[&str], fallback: Hsla| -> Hsla {
-        names
-            .iter()
-            .find_map(|name| syntax.style_for_name(name).and_then(|style| style.color))
-            .unwrap_or(fallback)
-    };
 
-    // Fallbacks match Cursor Dark/Light semantic symbol icon palette when a theme lacks a syntax token.
-    let purple_fallback = if is_light {
+    // Match Cursor / VS Code's standard symbolIcon.* semantic palette so symbol kinds remain
+    // instantly scannable regardless of custom editor syntax color overrides.
+    let purple = if is_light {
         hsla(274. / 360., 0.52, 0.37, 1.0)
     } else {
         hsla(274. / 360., 0.53, 0.67, 1.0)
     };
-    let amber_fallback = if is_light {
+    let amber = if is_light {
         hsla(35. / 360., 1.0, 0.42, 1.0)
     } else {
         hsla(35. / 360., 0.85, 0.55, 1.0)
     };
-    let blue_fallback = if is_light {
+    let blue = if is_light {
         hsla(204. / 360., 1.0, 0.40, 1.0)
     } else {
         hsla(208. / 360., 1.0, 0.73, 1.0)
     };
+    let neutral = colors.text_muted;
 
     match kind {
-        Some(SymbolKind::Method) => (
-            IconName::SymbolMethod,
-            syntax_color(&["function.method", "function"], purple_fallback),
-        ),
-        Some(SymbolKind::Function | SymbolKind::Constructor) => (
-            IconName::SymbolFunction,
-            syntax_color(&["function", "function.method"], purple_fallback),
-        ),
-        Some(SymbolKind::Class) => (
-            IconName::SymbolClass,
-            syntax_color(&["type", "constructor"], amber_fallback),
-        ),
-        Some(SymbolKind::Object) => (
-            IconName::SymbolModule,
-            syntax_color(&["type", "namespace"], amber_fallback),
-        ),
-        Some(SymbolKind::Struct) => (
-            IconName::SymbolStruct,
-            syntax_color(&["type"], amber_fallback),
-        ),
-        Some(SymbolKind::Interface) => (
-            IconName::SymbolInterface,
-            syntax_color(&["type.interface", "type"], blue_fallback),
-        ),
-        Some(SymbolKind::Enum) => (
-            IconName::SymbolEnum,
-            syntax_color(&["enum", "type"], amber_fallback),
-        ),
-        Some(SymbolKind::EnumMember) => (
-            IconName::SymbolEnumMember,
-            syntax_color(&["variant", "constant", "property"], blue_fallback),
-        ),
-        Some(SymbolKind::Field) => (
-            IconName::SymbolField,
-            syntax_color(&["property", "variable.member", "variable"], blue_fallback),
-        ),
-        Some(SymbolKind::Property) => (
-            IconName::SymbolProperty,
-            syntax_color(&["property", "variable"], blue_fallback),
-        ),
-        Some(SymbolKind::Variable | SymbolKind::Array) => (
-            IconName::SymbolVariable,
-            syntax_color(&["variable", "property"], blue_fallback),
-        ),
-        Some(SymbolKind::Constant | SymbolKind::Number | SymbolKind::Boolean) => (
-            IconName::SymbolConstant,
-            syntax_color(&["constant", "number"], colors.text_muted),
-        ),
-        Some(SymbolKind::Module | SymbolKind::Namespace | SymbolKind::Package | SymbolKind::File) => (
-            IconName::SymbolModule,
-            syntax_color(&["namespace", "module"], colors.text_muted),
-        ),
-        Some(SymbolKind::Operator | SymbolKind::Event) => (
-            IconName::SymbolOperator,
-            syntax_color(&["operator", "function.macro", "keyword"], purple_fallback),
-        ),
-        Some(SymbolKind::TypeParameter) => (
-            IconName::SymbolClass,
-            syntax_color(&["type"], amber_fallback),
-        ),
-        Some(SymbolKind::String | SymbolKind::Key | SymbolKind::Null) => (
-            IconName::SymbolKeyword,
-            syntax_color(&["title", "string", "keyword"], colors.text_muted),
-        ),
-        None => (IconName::Code, colors.text_muted),
+        Some(SymbolKind::Method) => (IconName::SymbolMethod, purple),
+        Some(SymbolKind::Function | SymbolKind::Constructor) => (IconName::SymbolFunction, purple),
+        Some(SymbolKind::Class) => (IconName::SymbolClass, amber),
+        Some(SymbolKind::Object) => (IconName::SymbolModule, amber),
+        Some(SymbolKind::Struct) => (IconName::SymbolStruct, amber),
+        Some(SymbolKind::Interface) => (IconName::SymbolInterface, blue),
+        Some(SymbolKind::Enum) => (IconName::SymbolEnum, amber),
+        Some(SymbolKind::EnumMember) => (IconName::SymbolEnumMember, blue),
+        Some(SymbolKind::Field) => (IconName::SymbolField, blue),
+        Some(SymbolKind::Property) => (IconName::SymbolProperty, neutral),
+        Some(SymbolKind::Variable | SymbolKind::Array) => (IconName::SymbolVariable, blue),
+        Some(SymbolKind::Constant | SymbolKind::Number | SymbolKind::Boolean) => {
+            (IconName::SymbolConstant, neutral)
+        }
+        Some(SymbolKind::Module | SymbolKind::Namespace | SymbolKind::Package | SymbolKind::File) => {
+            (IconName::SymbolModule, neutral)
+        }
+        Some(SymbolKind::Operator | SymbolKind::Event) => (IconName::SymbolOperator, amber),
+        Some(SymbolKind::TypeParameter) => (IconName::SymbolClass, amber),
+        Some(SymbolKind::String | SymbolKind::Key | SymbolKind::Null) => {
+            (IconName::SymbolKeyword, neutral)
+        }
+        None => (IconName::Code, neutral),
     }
 }
 

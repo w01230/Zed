@@ -1,8 +1,9 @@
 use crate::{
     Copy, CopyAndTrim, CopyPermalinkToLine, Cut, DisplayPoint, DisplaySnapshot, Editor,
     EvaluateSelectedText, FindAllReferences, GoToDeclaration, GoToDefinition, GoToImplementation,
-    GoToTypeDefinition, Paste, Rename, RevealInFileManager, RunToCursor, SelectMode,
-    SelectionEffects, SelectionExt, ToDisplayPoint, ToggleCodeActions,
+    GoToTypeDefinition, Paste, PeekDefinition, PeekReferences, PeekTypeDefinition, Rename,
+    RevealInFileManager, RunToCursor, SelectMode, SelectionEffects, SelectionExt, ToDisplayPoint,
+    ToggleCodeActions,
     actions::{Format, FormatSelections},
     selections_collection::SelectionsCollection,
 };
@@ -257,11 +258,13 @@ pub fn deploy_context_menu(
                     |builder| builder.separator(),
                 )
                 .action("Go to Definition", Box::new(GoToDefinition::default()))
+                .action("Peek Definition", Box::new(PeekDefinition))
                 .action("Go to Declaration", Box::new(GoToDeclaration::default()))
                 .action(
                     "Go to Type Definition",
                     Box::new(GoToTypeDefinition::default()),
                 )
+                .action("Peek Type Definition", Box::new(PeekTypeDefinition))
                 .action(
                     "Go to Implementation",
                     Box::new(GoToImplementation::default()),
@@ -270,6 +273,7 @@ pub fn deploy_context_menu(
                     "Find All References",
                     Box::new(FindAllReferences::default()),
                 )
+                .action("Peek References", Box::new(PeekReferences))
                 .action(
                     "Show Incoming Calls",
                     Box::new(zed_actions::ShowIncomingCalls),

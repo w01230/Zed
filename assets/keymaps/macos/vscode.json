@@ -17,6 +17,8 @@
       "cmd-k cmd-c": ["editor::ToggleComments", { "advance_downwards": false, "comment_empty_lines": false }], // Add Line Comment (closest analog)
       "cmd-/": ["editor::ToggleComments", { "advance_downwards": false, "comment_empty_lines": false }],
       "cmd-k f12": "editor::GoToDefinitionSplit", // Open Definition to the Side
+      "alt-f12": "editor::PeekDefinition",
+      "shift-f12": "editor::PeekReferences",
     },
   },
   {

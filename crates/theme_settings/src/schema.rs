@@ -1107,4 +1107,24 @@ mod tests {
             Some(override_color)
         );
     }
+
+    #[test]
+    fn cursor_bundled_theme_parses_and_refines() {
+        let raw = include_bytes!("../../../assets/themes/cursor/cursor.json");
+        let family: crate::ThemeFamilyContent =
+            serde_json::from_slice(raw).expect("cursor.json should deserialize cleanly");
+        let refined = crate::refine_theme_family(family);
+        let names: Vec<&str> = refined
+            .themes
+            .iter()
+            .map(|theme| theme.name.as_ref())
+            .collect();
+        assert_eq!(names, vec!["Cursor Dark", "Cursor Light"]);
+        let dark = &refined.themes[0];
+        assert_eq!(dark.styles.colors.panel_background, parse_color("#141414ff"));
+        assert_eq!(
+            dark.styles.colors.editor_background,
+            parse_color("#191919ff")
+        );
+    }
 }

@@ -1,7 +1,74 @@
 [
   {
+    "token_modifiers": ["deprecated"],
+    "strikethrough": true
+  },
+  {
     "token_type": "variable",
     "token_modifiers": ["readonly"],
     "style": ["constant"]
+  },
+  {
+    "token_type": "variable",
+    "token_modifiers": ["globalScope"],
+    "style": ["variable.global", "variable.special", "variable"]
+  },
+  {
+    "token_type": "variable",
+    "token_modifiers": ["fileScope"],
+    "style": ["variable.file", "variable.special", "variable"]
+  },
+  {
+    "token_type": "variable",
+    "token_modifiers": ["functionScope"],
+    "style": ["variable.local", "variable"]
+  },
+  {
+    "token_type": "macro",
+    "style": ["constant.macro", "function.macro", "preproc", "constant"]
+  },
+  {
+    "token_type": "enum",
+    "style": ["type.enum", "enum", "type"]
+  },
+  {
+    "token_type": "enumMember",
+    "style": ["type.enum.member", "variant", "constant", "type.enum"]
+  },
+  {
+    "token_type": "concept",
+    "style": ["type.interface", "type"]
+  },
+  {
+    "token_type": "bracket",
+    "style": ["punctuation.bracket"]
+  },
+  {
+    "token_type": "property",
+    "style": ["property", "variable.member"]
+  },
+  {
+    "token_type": "modifier",
+    "style": ["keyword.modifier", "keyword"]
+  },
+  {
+    "token_type": "function",
+    "token_modifiers": ["declaration"],
+    "style": ["function.definition", "function"]
+  },
+  {
+    "token_type": "function",
+    "token_modifiers": ["definition"],
+    "style": ["function.definition", "function"]
+  },
+  {
+    "token_type": "method",
+    "token_modifiers": ["declaration"],
+    "style": ["function.method.definition", "function.method", "function"]
+  },
+  {
+    "token_type": "method",
+    "token_modifiers": ["definition"],
+    "style": ["function.method.definition", "function.method", "function"]
   }
 ]

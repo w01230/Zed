@@ -63,6 +63,7 @@ use ui::{
     ContextMenu, DecoratedIcon, IconDecoration, IconDecorationKind, IndentGuideColors,
     IndentGuideLayout, Indicator, KeyBinding, ListItem, ListItemSpacing, ProjectEmptyState,
     ScrollAxes, ScrollableHandle, Scrollbars, StickyCandidate, Tooltip, WithScrollbar, prelude::*,
+    rems_from_px,
 };
 use util::{
     ResultExt, TryFutureExt,
@@ -6190,7 +6191,9 @@ impl ProjectPanel {
             None
         };
 
-        let show_focused_border = !self.mouse_down && is_active && self.contains_focus(window, cx);
+        let is_focused = self.contains_focus(window, cx);
+        let is_root = depth == 0;
+        let show_focused_border = !self.mouse_down && is_active && is_focused;
 
         let border_color = if show_focused_border {
             match validation_color_and_message {
@@ -6237,6 +6240,31 @@ impl ProjectPanel {
                 false
             }
         };
+        let is_macos = cfg!(target_os = "macos");
+        let theme_colors = cx.theme().colors();
+        let macos_pill_bg = if is_highlighted && folded_directory_drag_target.is_none() {
+            Some(item_colors.drag_over)
+        } else if is_marked || is_active {
+            Some(if is_focused {
+                theme_colors.ghost_element_active
+            } else {
+                theme_colors.ghost_element_selected
+            })
+        } else {
+            None
+        };
+        let macos_pill_hover_bg = if is_marked || is_active {
+            macos_pill_bg.unwrap_or(theme_colors.ghost_element_hover)
+        } else {
+            theme_colors.ghost_element_hover
+        };
+        let macos_label_color = if is_active || is_marked || is_root {
+            filename_text_color
+        } else if filename_text_color == Color::Default {
+            Color::Muted
+        } else {
+            filename_text_color
+        };
         let git_indicator = settings
             .git_status_indicator
             .then(|| git_status_indicator(details.git_status))
@@ -6282,16 +6310,24 @@ impl ProjectPanel {
                 },
             )
             .cursor_pointer()
-            .rounded_none()
-            .bg(bg_color)
-            .border_1()
-            .border_r_2()
-            .border_color(border_color)
-            .hover(|style| style.bg(bg_hover_color).border_color(border_hover_color))
+            .when(is_macos, |this| {
+                this.w_full()
+                    .px(px(4.))
+                    .py(px(0.5))
+                    .when(is_sticky, |this| this.bg(item_colors.default))
+            })
+            .when(!is_macos, |this| {
+                this.rounded_none()
+                    .bg(bg_color)
+                    .border_1()
+                    .border_r_2()
+                    .border_color(border_color)
+                    .hover(|style| style.bg(bg_hover_color).border_color(border_hover_color))
+            })
             .when(is_sticky, |this| this.block_mouse_except_scroll())
             .when(!is_sticky, |this| {
                 this.when(
-                    is_highlighted && folded_directory_drag_target.is_none(),
+                    !is_macos && is_highlighted && folded_directory_drag_target.is_none(),
                     |this| {
                         this.border_color(transparent_white())
                             .bg(item_colors.drag_over)
@@ -6637,7 +6673,282 @@ impl ProjectPanel {
                     cx.stop_propagation();
                 }),
             )
-            .child(
+            .child(if is_macos {
+                let decoration_color =
+                    entry_diagnostic_aware_icon_decoration_and_color(diagnostic_severity)
+                        .map(|(_, color)| color);
+                let pill_knockout_bg = macos_pill_bg.unwrap_or(item_colors.default);
+                let decorated = |glyph: SharedString,
+                                 decoration_kind: IconDecorationKind,
+                                 color: Color,
+                                 icon_size: IconSize| {
+                    DecoratedIcon::new(
+                        Icon::from_path(glyph)
+                            .size(icon_size)
+                            .color(Color::Muted),
+                        Some(
+                            IconDecoration::new(decoration_kind, pill_knockout_bg, cx)
+                                .group_name(Some(GROUP_NAME.into()))
+                                .knockout_hover_color(macos_pill_hover_bg)
+                                .color(color.color(cx))
+                                .position(Point {
+                                    x: px(-2.),
+                                    y: px(-2.),
+                                }),
+                        ),
+                    )
+                    .into_any_element()
+                };
+
+                let chevron_size = IconSize::Custom(rems_from_px(12_f32));
+                let file_icon_size = IconSize::Custom(rems_from_px(15_f32));
+
+                let icon_slot = if let Some(icon) = &icon {
+                    Some(
+                        h_flex()
+                            .size(px(16.))
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .child(match diagnostic_mark.zip(decoration_color) {
+                                Some((DiagnosticMark::OnIcon(decoration_kind), color)) => {
+                                    decorated(icon.clone(), decoration_kind, color, file_icon_size)
+                                }
+                                _ => Icon::from_path(icon.to_string())
+                                    .size(file_icon_size)
+                                    .color(Color::Muted)
+                                    .into_any_element(),
+                            }),
+                    )
+                } else if let Some(DiagnosticMark::Standalone(icon_name)) = diagnostic_mark {
+                    let color = entry_diagnostic_aware_icon_name_and_color(diagnostic_severity)
+                        .map_or(Color::Error, |(_, color)| color);
+                    Some(
+                        h_flex()
+                            .size(px(16.))
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .child(Icon::new(icon_name).color(color).size(IconSize::Small)),
+                    )
+                } else if chevron.is_some() {
+                    None
+                } else {
+                    Some(div().size(px(16.)).flex_none())
+                };
+
+                let chevron_el = chevron.map(|chevron| {
+                    h_flex()
+                        .size(px(14.))
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .child(match diagnostic_mark.zip(decoration_color) {
+                            Some((DiagnosticMark::OnChevron(decoration_kind), color)) => {
+                                decorated(chevron, decoration_kind, color, chevron_size)
+                            }
+                            _ => Icon::from_path(chevron)
+                                .size(chevron_size)
+                                .color(Color::Muted)
+                                .into_any_element(),
+                        })
+                });
+
+                let leading = match (chevron_el, icon_slot) {
+                    (Some(chevron_el), Some(icon_slot)) => h_flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(2.))
+                        .child(chevron_el)
+                        .child(icon_slot)
+                        .into_any_element(),
+                    (Some(chevron_el), None) => chevron_el.into_any_element(),
+                    (None, Some(icon_slot)) if reserves_chevron_slot => h_flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(2.))
+                        .child(div().size(px(14.)).flex_none())
+                        .child(icon_slot)
+                        .into_any_element(),
+                    (None, Some(icon_slot)) => icon_slot.into_any_element(),
+                    (None, None) => div().into_any_element(),
+                };
+
+                let end_slot = (canonical_path.is_some()
+                    || diagnostic_count.is_some()
+                    || git_indicator.is_some())
+                .then(|| {
+                    let symlink_element = canonical_path.map(|path| {
+                        div()
+                            .id("symlink_icon")
+                            .tooltip(move |_window, cx| {
+                                Tooltip::with_meta(
+                                    path.to_string_lossy().into_owned(),
+                                    None,
+                                    "Symbolic Link",
+                                    cx,
+                                )
+                            })
+                            .child(
+                                Icon::new(IconName::ArrowUpRight)
+                                    .size(IconSize::Indicator)
+                                    .color(macos_label_color),
+                            )
+                    });
+                    h_flex()
+                        .gap(px(5.))
+                        .flex_none()
+                        .items_center()
+                        .pl(px(6.))
+                        .pr(px(2.))
+                        .when_some(diagnostic_count, |this, count| {
+                            this.when(count.error_count > 0, |this| {
+                                this.child(
+                                    Label::new(count.capped_error_count())
+                                        .size(LabelSize::Small)
+                                        .weight(FontWeight::MEDIUM)
+                                        .color(Color::Error),
+                                )
+                            })
+                            .when(count.warning_count > 0, |this| {
+                                this.child(
+                                    Label::new(count.capped_warning_count())
+                                        .size(LabelSize::Small)
+                                        .weight(FontWeight::MEDIUM)
+                                        .color(Color::Warning),
+                                )
+                            })
+                        })
+                        .when_some(git_indicator, |this, (label, color)| {
+                            let git_indicator = if kind.is_dir() {
+                                div()
+                                    .size(px(5.))
+                                    .rounded_full()
+                                    .bg(color.color(cx).opacity(0.65))
+                                    .into_any_element()
+                            } else {
+                                Label::new(label)
+                                    .size(LabelSize::Small)
+                                    .weight(FontWeight::SEMIBOLD)
+                                    .color(color)
+                                    .into_any_element()
+                            };
+
+                            this.child(git_indicator)
+                        })
+                        .when_some(symlink_element, |this, el| this.child(el))
+                });
+
+                let label_container = if show_editor {
+                    h_flex()
+                        .h(px(22.))
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .child(self.filename_editor.clone())
+                } else {
+                    h_flex()
+                        .h(px(22.))
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .when(!settings.scrollbar.horizontal_scroll, |this| {
+                            this.overflow_hidden()
+                        })
+                        .map(|this| match self.state.ancestors.get(&entry_id) {
+                            Some(folded_ancestors) => {
+                                this.children(self.render_folder_elements(
+                                    folded_ancestors,
+                                    entry_id,
+                                    file_name,
+                                    path_style,
+                                    is_sticky,
+                                    kind.is_file(),
+                                    is_active || is_marked,
+                                    settings.drag_and_drop,
+                                    settings.bold_folder_labels || is_root,
+                                    item_colors.drag_over,
+                                    folded_directory_drag_target,
+                                    macos_label_color,
+                                    cx,
+                                ))
+                            }
+                            None => {
+                                let is_root_dir = is_root && kind.is_dir();
+                                let display_name = if is_root_dir {
+                                    file_name.to_uppercase()
+                                } else {
+                                    file_name
+                                };
+                                this.child(
+                                    Label::new(display_name)
+                                        .size(if is_root_dir {
+                                            LabelSize::Custom(rems_from_px(12.5_f32))
+                                        } else {
+                                            LabelSize::Default
+                                        })
+                                        .single_line()
+                                        .when(!settings.scrollbar.horizontal_scroll, |label| {
+                                            label.truncate()
+                                        })
+                                        .color(macos_label_color)
+                                        .when(
+                                            (settings.bold_folder_labels && kind.is_dir())
+                                                || is_root,
+                                            |this| this.weight(FontWeight::SEMIBOLD),
+                                        )
+                                        .into_any_element(),
+                                )
+                            }
+                        })
+                };
+
+                h_flex()
+                    .id(id)
+                    .w_full()
+                    .h(px(22.))
+                    .pl(px(6.) + px(depth as f32 * settings.indent_size))
+                    .pr(px(6.))
+                    .gap(px(5.))
+                    .items_center()
+                    .justify_between()
+                    .rounded(px(4.))
+                    .when_some(macos_pill_bg, |pill, bg| pill.bg(bg))
+                    .hover(move |style| style.bg(macos_pill_hover_bg))
+                    .when_some(
+                        validation_color_and_message.as_ref(),
+                        |pill, (color, _)| pill.border_1().border_color(*color),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            if !this.marked_entries.contains(&selection) {
+                                this.marked_entries.clear();
+                            }
+                            this.deploy_context_menu(
+                                ContextMenuPlacement::AtMouse(event.position),
+                                entry_id,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap(px(5.))
+                            .when(!settings.scrollbar.horizontal_scroll, |this| {
+                                this.overflow_hidden()
+                            })
+                            .child(leading)
+                            .child(label_container),
+                    )
+                    .children(end_slot)
+                    .into_any_element()
+            } else {
                 ListItem::new(id)
                     .indent_level(depth)
                     .indent_step_size(px(settings.indent_size))
@@ -6850,8 +7161,9 @@ impl ProjectPanel {
                             );
                         },
                     ))
-                    .overflow_x(),
-            )
+                    .overflow_x()
+                    .into_any_element()
+            })
             .when_some(validation_color_and_message, |this, (color, message)| {
                 this.relative().child(deferred(
                     div()
@@ -7492,7 +7804,7 @@ impl ProjectPanel {
                     cx,
                 )
                 .when(index == last_item_index, |this| {
-                    let shadow_color_top = hsla(0.0, 0.0, 0.0, 0.1);
+                    let shadow_color_top = hsla(0.0, 0.0, 0.0, 0.14);
                     let shadow_color_bottom = hsla(0.0, 0.0, 0.0, 0.);
                     let sticky_shadow = div()
                         .absolute()
@@ -7505,7 +7817,11 @@ impl ProjectPanel {
                             linear_color_stop(shadow_color_top, 1.),
                             linear_color_stop(shadow_color_bottom, 0.),
                         ));
-                    this.child(sticky_shadow)
+                    this.when(cfg!(target_os = "macos"), |this| {
+                        this.border_b_1()
+                            .border_color(cx.theme().colors().border_variant)
+                    })
+                    .child(sticky_shadow)
                 })
                 .into_any()
             })
@@ -7654,6 +7970,9 @@ impl Render for ProjectPanel {
                     }
                 }));
             }
+            let is_macos = cfg!(target_os = "macos");
+            let is_read_only = project.is_read_only(cx);
+
             h_flex()
                 .id("project-panel")
                 .group("project-panel")
@@ -7716,7 +8035,7 @@ impl Render for ProjectPanel {
                 .on_action(cx.listener(Self::remove_from_project))
                 .on_action(cx.listener(Self::compare_marked_files))
                 .on_action(cx.listener(Self::open_context_menu))
-                .when(!project.is_read_only(cx), |el| {
+                .when(!is_read_only, |el| {
                     el.on_action(cx.listener(Self::new_file))
                         .on_action(cx.listener(Self::new_directory))
                         .on_action(cx.listener(Self::rename))
@@ -7833,9 +8152,12 @@ impl Render for ProjectPanel {
                                     .with_render_fn(
                                         cx.entity(),
                                         move |this, params, _, cx| {
-                                            const LEFT_OFFSET: Pixels =
-                                                ui::LIST_ITEM_INDENT_GUIDE_LEFT_OFFSET;
-                                            const PADDING_Y: Pixels = px(4.);
+                                            let left_offset = if is_macos {
+                                                px(17.)
+                                            } else {
+                                                ui::LIST_ITEM_INDENT_GUIDE_LEFT_OFFSET
+                                            };
+                                            let padding_y = if is_macos { px(0.) } else { px(4.) };
                                             const HITBOX_OVERDRAW: Pixels = px(3.);
 
                                             let active_indent_guide_index = this
@@ -7855,12 +8177,12 @@ impl Render for ProjectPanel {
                                                     let offset = if layout.continues_offscreen {
                                                         px(0.)
                                                     } else {
-                                                        PADDING_Y
+                                                        padding_y
                                                     };
                                                     let bounds = Bounds::new(
                                                         point(
                                                             layout.offset.x * indent_size
-                                                                + LEFT_OFFSET,
+                                                                + left_offset,
                                                             layout.offset.y * item_height + offset,
                                                         ),
                                                         size(
@@ -7930,8 +8252,11 @@ impl Render for ProjectPanel {
                                         .with_render_fn(
                                             cx.entity(),
                                             move |_, params, _, _| {
-                                                const LEFT_OFFSET: Pixels =
-                                                    ui::LIST_ITEM_INDENT_GUIDE_LEFT_OFFSET;
+                                                let left_offset = if is_macos {
+                                                    px(17.)
+                                                } else {
+                                                    ui::LIST_ITEM_INDENT_GUIDE_LEFT_OFFSET
+                                                };
 
                                                 let indent_size = params.indent_size;
                                                 let item_height = params.item_height;
@@ -7943,7 +8268,7 @@ impl Render for ProjectPanel {
                                                         let bounds = Bounds::new(
                                                             point(
                                                                 layout.offset.x * indent_size
-                                                                    + LEFT_OFFSET,
+                                                                    + left_offset,
                                                                 layout.offset.y * item_height,
                                                             ),
                                                             size(

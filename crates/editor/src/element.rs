@@ -575,6 +575,24 @@ impl EditorElement {
         });
         register_action(editor, window, |editor, action, window, cx| {
             editor
+                .peek_definition(action, window, cx)
+                .detach_and_log_err(cx);
+        });
+        register_action(editor, window, |editor, action, window, cx| {
+            editor
+                .peek_type_definition(action, window, cx)
+                .detach_and_log_err(cx);
+        });
+        register_action(editor, window, |editor, action, window, cx| {
+            editor
+                .peek_references(action, window, cx)
+                .detach_and_log_err(cx);
+        });
+        register_action(editor, window, Editor::close_peek);
+        register_action(editor, window, Editor::next_peek_result);
+        register_action(editor, window, Editor::prev_peek_result);
+        register_action(editor, window, |editor, action, window, cx| {
+            editor
                 .go_to_type_definition_split(action, window, cx)
                 .detach_and_log_err(cx);
         });
@@ -4560,11 +4578,14 @@ impl EditorElement {
         }
 
         let hover_popovers = self.editor.update(cx, |editor, cx| {
+            let can_show_quick_actions =
+                editor.mode.is_full() && editor.semantics_provider.is_some();
             editor.hover_state.render(
                 snapshot,
                 visible_display_row_range.clone(),
                 max_size,
                 &editor.text_layout_details(window, cx),
+                can_show_quick_actions,
                 window,
                 cx,
             )

@@ -40,6 +40,7 @@ mod linked_editing_ranges;
 mod lsp_ext;
 mod mouse_context_menu;
 pub mod movement;
+mod peek;
 mod persistence;
 mod runnables;
 mod rust_analyzer_ext;
@@ -1077,6 +1078,7 @@ pub struct Editor {
     linked_edit_ranges: linked_editing_ranges::LinkedEditingRanges,
     pending_rename: Option<RenameState>,
     pending_inline_input: Option<InlineInputState>,
+    active_peek: Option<peek::PeekState>,
     searchable: bool,
     cursor_shape: CursorShape,
     /// Whether the cursor is offset one character to the left when something is
@@ -2468,6 +2470,7 @@ impl Editor {
             linked_editing_range_task: None,
             pending_rename: None,
             pending_inline_input: None,
+            active_peek: None,
             searchable: !is_minimap,
             cursor_shape: EditorSettings::get_global(cx)
                 .cursor_shape
@@ -2815,6 +2818,9 @@ impl Editor {
         }
         if self.pending_inline_input.is_some() {
             key_context.add("inline_input");
+        }
+        if self.active_peek.is_some() {
+            key_context.add("peeking");
         }
 
         if let Some(snippet_stack) = self.snippet_stack.last() {
@@ -3588,6 +3594,7 @@ impl Editor {
 
         dismissed |= self.take_rename(false, window, cx).is_some();
         dismissed |= self.take_inline_input(window, cx).is_some();
+        dismissed |= self.dismiss_peek(window, cx);
         dismissed |= self.hide_blame_popover(true, cx);
         dismissed |= hide_hover(self, cx);
         dismissed |= self.hide_signature_help(cx, SignatureHelpHiddenBy::Escape);
