@@ -1993,6 +1993,9 @@ impl Editor {
                         annotation_range: outline_item.annotation_range.and_then(|range| {
                             multi_buffer.buffer_anchor_range_to_anchor_range(range)
                         }),
+                        kind: outline_item.kind,
+                        detail: outline_item.detail,
+                        deprecated: outline_item.deprecated,
                     })
                 })
                 .collect()
@@ -10221,8 +10224,10 @@ impl Editor {
                 });
             }
             multi_buffer::Event::Reparsed(buffer_id) => {
+                let snapshot = self.display_snapshot(cx);
                 self.refresh_runnables(Some(*buffer_id), window, cx);
-                self.refresh_selected_text_highlights(&self.display_snapshot(cx), true, window, cx);
+                self.refresh_selected_text_highlights(&snapshot, true, window, cx);
+                self.refresh_sticky_headers(&snapshot, cx);
                 self.colorize_brackets(true, cx);
                 jsx_tag_auto_close::refresh_enabled_in_any_buffer(self, multibuffer, cx);
 
@@ -10248,6 +10253,7 @@ impl Editor {
                     self.refresh_document_highlights(cx);
                 }
                 jsx_tag_auto_close::refresh_enabled_in_any_buffer(self, multibuffer, cx);
+                self.refresh_sticky_headers(&self.display_snapshot(cx), cx);
                 cx.emit(EditorEvent::Reparsed(*buffer_id));
                 self.update_edit_prediction_settings(cx);
                 cx.notify();
@@ -12546,15 +12552,16 @@ impl EditorSnapshot {
 
             let is_singleton = self.buffer_snapshot().is_singleton();
 
+            let is_macos = cfg!(target_os = "macos");
             let left_padding = git_blame_entries_width.unwrap_or(Pixels::ZERO)
                 + if !is_singleton {
-                    ch_width * 4.0
+                    ch_width * if is_macos { 3.0 } else { 4.0 }
                 // runnables, breakpoints and bookmarks are shown in the same place
                 // if all three are there only the runnable is shown
                 } else if show_runnables || show_breakpoints || show_bookmarks {
-                    ch_width * 3.0
+                    ch_width * if is_macos { 2.25 } else { 3.0 }
                 } else if show_git_gutter && show_line_numbers {
-                    ch_width * 2.0
+                    ch_width * if is_macos { 1.5 } else { 2.0 }
                 } else if show_git_gutter || show_line_numbers {
                     ch_width
                 } else {
@@ -12564,9 +12571,9 @@ impl EditorSnapshot {
             let shows_folds = is_singleton && gutter_settings.folds;
 
             let right_padding = if shows_folds && show_line_numbers {
-                ch_width * 4.0
+                ch_width * if is_macos { 2.75 } else { 4.0 }
             } else if shows_folds || (!is_singleton && show_line_numbers) {
-                ch_width * 3.0
+                ch_width * if is_macos { 2.25 } else { 3.0 }
             } else if show_line_numbers {
                 ch_width
             } else {

@@ -1,7 +1,8 @@
 use gpui::{
     AnyView, App, DismissEvent, Entity, EventEmitter, FocusHandle, Global, ManagedView,
-    MouseButton, Subscription, WeakFocusHandle,
+    MouseButton, Subscription, WeakFocusHandle, hsla,
 };
+use theme::Appearance;
 use ui::prelude::*;
 
 #[derive(Debug)]
@@ -288,9 +289,14 @@ impl Render for ModalLayer {
             .inset_0()
             .occlude()
             .when(active_modal.modal.fade_out_background(cx), |this| {
-                let mut background = cx.theme().colors().elevated_surface_background;
-                background.fade_out(0.2);
-                this.bg(background)
+                if cfg!(target_os = "macos") {
+                    let is_light = cx.theme().appearance() == Appearance::Light;
+                    this.bg(hsla(0., 0., 0., if is_light { 0.14 } else { 0.36 }))
+                } else {
+                    let mut background = cx.theme().colors().elevated_surface_background;
+                    background.fade_out(0.2);
+                    this.bg(background)
+                }
             })
             .on_mouse_down(
                 MouseButton::Left,

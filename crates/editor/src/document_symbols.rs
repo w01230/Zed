@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use gpui::{App, Context, HighlightStyle, Task};
+use gpui::{App, Context, Entity, HighlightStyle, Task};
 use itertools::Itertools as _;
 use language::language_settings::LanguageSettings;
 use language::{Buffer, LanguageAwareStyling, OutlineItem, highlight_ranges_from_text};
@@ -17,6 +17,19 @@ use crate::display_map::DisplaySnapshot;
 use crate::{Editor, LSP_REQUEST_DEBOUNCE_TIMEOUT, LspDataKind};
 
 impl Editor {
+    fn has_capable_document_symbols_server(&self, buffer: &Entity<Buffer>, cx: &mut App) -> bool {
+        let Some(lsp_store) = self
+            .project
+            .as_ref()
+            .map(|project| project.read(cx).lsp_store().clone())
+        else {
+            return false;
+        };
+        lsp_store.update(cx, |lsp_store, cx| {
+            lsp_store.has_capable_document_symbols_server(buffer, cx)
+        })
+    }
+
     /// Returns all document outline items for a buffer, using LSP or
     /// tree-sitter based on the `document_symbols` setting.
     /// External consumers (outline modal, outline panel, breadcrumbs) should use this.
@@ -29,26 +42,33 @@ impl Editor {
             return Task::ready(Vec::new());
         };
 
-        if lsp_symbols_enabled(buffer.read(cx), cx) {
+        if lsp_symbols_enabled(buffer.read(cx), cx)
+            && self.has_capable_document_symbols_server(&buffer, cx)
+        {
             let refresh_task = self
                 .lsp_data_tasks
                 .get(&buffer_id)
                 .and_then(|tasks| tasks.get(&LspDataKind::DocumentSymbols))
                 .cloned();
+            let buffer_snapshot = buffer.read(cx).snapshot();
+            let syntax = cx.theme().syntax().clone();
             cx.spawn(async move |editor, cx| {
                 if let Some(refresh_task) = refresh_task {
                     refresh_task.await;
                 }
-                editor
+                let lsp_items = editor
                     .read_with(cx, |editor, _| {
-                        editor
-                            .lsp_document_symbols
-                            .get(&buffer_id)
-                            .cloned()
-                            .unwrap_or_default()
+                        editor.lsp_document_symbols.get(&buffer_id).cloned()
                     })
                     .ok()
-                    .unwrap_or_default()
+                    .flatten();
+                if let Some(items) = lsp_items {
+                    items
+                } else {
+                    cx.background_executor()
+                        .spawn(async move { buffer_snapshot.outline(Some(&syntax)).items })
+                        .await
+                }
             })
         } else {
             let buffer_snapshot = buffer.read(cx).snapshot();
@@ -63,7 +83,7 @@ impl Editor {
         &self,
         cursor: Anchor,
         multi_buffer_snapshot: &MultiBufferSnapshot,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> bool {
         let Some((anchor, _)) = multi_buffer_snapshot.anchor_to_buffer_anchor(cursor) else {
             return false;
@@ -72,6 +92,8 @@ impl Editor {
             return false;
         };
         lsp_symbols_enabled(buffer.read(cx), cx)
+            && self.has_capable_document_symbols_server(&buffer, cx)
+            && self.lsp_document_symbols.contains_key(&anchor.buffer_id)
     }
 
     /// Filters editor-local LSP document symbols to the ancestor chain
@@ -125,6 +147,9 @@ impl Editor {
                                 ..multi_buffer_snapshot.anchor_in_buffer(r.end)?,
                         )
                     }),
+                    kind: item.kind,
+                    detail: item.detail.clone(),
+                    deprecated: item.deprecated,
                 })
             })
             .collect::<Vec<_>>();
@@ -498,6 +523,9 @@ mod tests {
                 name_ranges: vec![name_range.clone()],
                 body_range: None,
                 annotation_range: None,
+                kind: None,
+                detail: None,
+                deprecated: false,
             };
             let label_start = Point::new(0, prefix.len() as u32);
             let label_end = Point::new(0, (prefix.len() + label.len()) as u32);
@@ -624,6 +652,9 @@ mod tests {
                 name_ranges: vec![0..label.len()],
                 body_range: None,
                 annotation_range: None,
+                kind: None,
+                detail: None,
+                deprecated: false,
             };
             let multibuffer = cx.new(|cx| {
                 let mut multibuffer = MultiBuffer::new(Capability::ReadWrite);

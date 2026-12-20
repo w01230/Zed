@@ -98,6 +98,69 @@ impl ParentElement for TabBar {
 
 impl RenderOnce for TabBar {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        if cfg!(target_os = "macos") {
+            let colors = cx.theme().colors();
+            return div()
+                .id(self.id)
+                .group("tab_bar")
+                .flex()
+                .flex_none()
+                .w_full()
+                .h(Tab::container_height(cx))
+                .bg(colors.tab_bar_background)
+                .children(self.leading_child)
+                .when(!self.start_children.is_empty(), |this| {
+                    this.child(
+                        h_flex()
+                            .flex_none()
+                            .gap(px(2.))
+                            .px(px(6.))
+                            .border_b_1()
+                            .border_r_1()
+                            .border_color(colors.border_variant)
+                            .children(self.start_children),
+                    )
+                })
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .h_full()
+                        .overflow_x_hidden()
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size_full()
+                                .border_b_1()
+                                .border_color(colors.border_variant),
+                        )
+                        .child(
+                            h_flex()
+                                .id("tabs")
+                                .flex_grow_1()
+                                .overflow_x_scroll()
+                                .when_some(self.scroll_handle, |cx, scroll_handle| {
+                                    cx.track_scroll(&scroll_handle)
+                                })
+                                .children(self.children),
+                        ),
+                )
+                .when(!self.end_children.is_empty(), |this| {
+                    this.child(
+                        h_flex()
+                            .flex_none()
+                            .gap(px(2.))
+                            .pl(px(4.))
+                            .pr(px(8.))
+                            .border_b_1()
+                            .border_color(colors.border_variant)
+                            .children(self.end_children),
+                    )
+                });
+        }
+
         div()
             .id(self.id)
             .group("tab_bar")

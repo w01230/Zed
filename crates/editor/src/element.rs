@@ -5466,6 +5466,11 @@ impl EditorElement {
         }
 
         let line_height = layout.position_map.line_height;
+        let default_corners = if cfg!(target_os = "macos") {
+            Corners::all(px(1.5))
+        } else {
+            Corners::all(px(0.))
+        };
         window.paint_layer(|window| {
             for (hunk, hitbox) in &layout.display_hunks {
                 let hunk_to_paint = match hunk {
@@ -5481,7 +5486,7 @@ impl EditorElement {
                         Some((
                             hunk_bounds,
                             cx.theme().colors().version_control_modified,
-                            Corners::all(px(0.)),
+                            default_corners,
                             DiffHunkStatus::modified_none(),
                         ))
                     }
@@ -5506,19 +5511,28 @@ impl EditorElement {
                             },
                         };
                         match status.kind {
-                            DiffHunkStatusKind::Deleted if display_row_range.is_empty() => (
-                                Bounds::new(
-                                    point(
-                                        hunk_hitbox.origin.x - hunk_hitbox.size.width,
-                                        hunk_hitbox.origin.y,
-                                    ),
-                                    size(hunk_hitbox.size.width * 2., hunk_hitbox.size.height),
-                                ),
-                                color,
-                                Corners::all(1. * line_height),
-                                *status,
-                            ),
-                            _ => (hunk_hitbox.bounds, color, Corners::all(px(0.)), *status),
+                            DiffHunkStatusKind::Deleted if display_row_range.is_empty() => {
+                                if cfg!(target_os = "macos") {
+                                    (hunk_hitbox.bounds, color, Corners::all(px(1.25)), *status)
+                                } else {
+                                    (
+                                        Bounds::new(
+                                            point(
+                                                hunk_hitbox.origin.x - hunk_hitbox.size.width,
+                                                hunk_hitbox.origin.y,
+                                            ),
+                                            size(
+                                                hunk_hitbox.size.width * 2.,
+                                                hunk_hitbox.size.height,
+                                            ),
+                                        ),
+                                        color,
+                                        Corners::all(1. * line_height),
+                                        *status,
+                                    )
+                                }
+                            }
+                            _ => (hunk_hitbox.bounds, color, default_corners, *status),
                         }
                     }),
                 };
@@ -5569,7 +5583,13 @@ impl EditorElement {
     fn gutter_strip_width(line_height: Pixels, cx: &App) -> Pixels {
         match EditorSettings::get_global(cx).gutter.git_gutter_width {
             GitGutterWidth::Custom(width) => px(*width),
-            GitGutterWidth::Default => (Self::DEFAULT_STRIP_WIDTH_RATIO * line_height).floor(),
+            GitGutterWidth::Default => {
+                if cfg!(target_os = "macos") {
+                    px(3.)
+                } else {
+                    (Self::DEFAULT_STRIP_WIDTH_RATIO * line_height).floor()
+                }
+            }
         }
     }
 
@@ -5602,6 +5622,21 @@ impl EditorElement {
     ) -> Bounds<Pixels> {
         let scroll_top = scroll_position.y * ScrollPixelOffset::from(line_height);
         let gutter_strip_width = Self::gutter_strip_width(line_height, cx);
+        let is_macos = cfg!(target_os = "macos");
+        // On macOS, position the slim diff indicator adjacent to the code text (Cursor style).
+        let strip_x = if is_macos && gutter_bounds.size.width >= gutter_strip_width + px(4.) {
+            gutter_bounds.size.width - gutter_strip_width - px(1.)
+        } else {
+            px(0.)
+        };
+        let vertical_inset = |start_y: Pixels, end_y: Pixels| -> (Pixels, Pixels) {
+            let height = end_y - start_y;
+            if is_macos && height > px(4.) {
+                (start_y + px(1.), height - px(2.))
+            } else {
+                (start_y, height)
+            }
+        };
 
         match hunk {
             DisplayDiffHunk::Folded { display_row, .. } => {
@@ -5609,8 +5644,9 @@ impl EditorElement {
                     - scroll_top)
                     .into();
                 let end_y = start_y + line_height;
-                let highlight_origin = gutter_bounds.origin + point(px(0.), start_y);
-                let highlight_size = size(gutter_strip_width, end_y - start_y);
+                let (inset_y, inset_height) = vertical_inset(start_y, end_y);
+                let highlight_origin = gutter_bounds.origin + point(strip_x, inset_y);
+                let highlight_size = size(gutter_strip_width, inset_height);
                 Bounds::new(highlight_origin, highlight_size)
             }
             DisplayDiffHunk::Unfolded {
@@ -5620,6 +5656,22 @@ impl EditorElement {
             } => {
                 if status.is_deleted() && display_row_range.is_empty() {
                     let row = display_row_range.start;
+
+                    if is_macos {
+                        let marker_width = px(6.);
+                        let marker_height = px(2.5);
+                        let row_y: Pixels =
+                            (row.as_f64() * ScrollPixelOffset::from(line_height) - scroll_top)
+                                .into();
+                        let marker_x = if gutter_bounds.size.width >= marker_width + px(2.) {
+                            gutter_bounds.size.width - marker_width - px(1.)
+                        } else {
+                            px(0.)
+                        };
+                        let highlight_origin =
+                            gutter_bounds.origin + point(marker_x, row_y - marker_height / 2.);
+                        return Bounds::new(highlight_origin, size(marker_width, marker_height));
+                    }
 
                     let offset = ScrollPixelOffset::from(line_height / 2.);
                     let start_y =
@@ -5664,9 +5716,10 @@ impl EditorElement {
                         end_row_in_current_excerpt.as_f64() * ScrollPixelOffset::from(line_height)
                             - scroll_top,
                     );
+                    let (inset_y, inset_height) = vertical_inset(start_y, end_y);
 
-                    let highlight_origin = gutter_bounds.origin + point(px(0.), start_y);
-                    let highlight_size = size(gutter_strip_width, end_y - start_y);
+                    let highlight_origin = gutter_bounds.origin + point(strip_x, inset_y);
+                    let highlight_size = size(gutter_strip_width, inset_height);
                     Bounds::new(highlight_origin, highlight_size)
                 }
             }
@@ -7325,8 +7378,15 @@ pub fn render_breadcrumb_text(
     cx: &App,
 ) -> gpui::AnyElement {
     const MAX_SEGMENTS: usize = 12;
+    let is_macos = cfg!(target_os = "macos");
 
-    let element = h_flex().flex_grow_1().text_ui(cx);
+    let element = h_flex().flex_grow_1().map(|this| {
+        if is_macos {
+            this.text_ui_sm(cx)
+        } else {
+            this.text_ui(cx)
+        }
+    });
 
     let prefix_end_ix = cmp::min(segments.len(), MAX_SEGMENTS / 2);
     let suffix_start_ix = cmp::max(
@@ -7344,7 +7404,13 @@ pub fn render_breadcrumb_text(
         );
     }
 
+    let segment_count = segments.len();
+    let colors = cx.theme().colors();
+    let hover_bg = colors.ghost_element_hover;
+    let active_text_color = colors.text;
+
     let highlighted_segments = segments.into_iter().enumerate().map(|(index, segment)| {
+        let is_last = index + 1 == segment_count;
         let mut text_style = window.text_style();
         if let Some(font) = &breadcrumb_font {
             text_style.font_family = font.family.clone();
@@ -7352,27 +7418,50 @@ pub fn render_breadcrumb_text(
             text_style.font_style = font.style;
             text_style.font_weight = font.weight;
         }
-        text_style.color = Color::Muted.color(cx);
+        text_style.color = if is_macos && is_last && !multibuffer_header {
+            active_text_color
+        } else {
+            Color::Muted.color(cx)
+        };
 
-        if index == 0
+        let content = if index == 0
             && !workspace::TabBarSettings::get_global(cx).show
             && active_item.is_dirty(cx)
             && let Some(styled_element) = apply_dirty_filename_style(&segment, &text_style, cx)
         {
-            return styled_element;
-        }
+            styled_element
+        } else {
+            StyledText::new(segment.text.replace('\n', " "))
+                .with_default_highlights(&text_style, segment.highlights)
+                .into_any()
+        };
 
-        StyledText::new(segment.text.replace('\n', " "))
-            .with_default_highlights(&text_style, segment.highlights)
-            .into_any()
+        if is_macos && !multibuffer_header {
+            h_flex()
+                .px(px(4.))
+                .py(px(1.))
+                .rounded_sm()
+                .hover(move |style| style.bg(hover_bg).text_color(active_text_color))
+                .child(content)
+                .into_any_element()
+        } else {
+            content
+        }
     });
 
     let breadcrumbs = Itertools::intersperse_with(highlighted_segments, || {
-        Label::new("›").color(Color::Placeholder).into_any_element()
+        if is_macos {
+            Icon::new(IconName::ChevronRight)
+                .size(IconSize::Custom(rems_from_px(10_f32)))
+                .color(Color::Placeholder)
+                .into_any_element()
+        } else {
+            Label::new("›").color(Color::Placeholder).into_any_element()
+        }
     });
 
     let breadcrumbs_stack = h_flex()
-        .gap_1()
+        .gap(if is_macos { px(2.) } else { px(4.) })
         .when(multibuffer_header, |this| {
             this.pl_2()
                 .border_l_1()
@@ -7399,7 +7488,7 @@ pub fn render_breadcrumb_text(
             .child(
                 ButtonLike::new("toggle outline view")
                     .child(breadcrumbs)
-                    .when(multibuffer_header, |this| {
+                    .when(multibuffer_header || is_macos, |this| {
                         this.style(ButtonStyle::Transparent)
                     })
                     .when(!multibuffer_header, |this| {
@@ -11349,6 +11438,15 @@ impl CursorLayout {
             //Draw background or border quad
             let cursor = if matches!(self.shape, CursorShape::Hollow) {
                 outline(bounds, self.color, BorderStyle::Solid)
+            } else if cfg!(target_os = "macos") && matches!(self.shape, CursorShape::Bar) {
+                quad(
+                    bounds,
+                    Corners::all(px(1.)),
+                    self.color,
+                    Edges::default(),
+                    transparent_black(),
+                    BorderStyle::default(),
+                )
             } else {
                 fill(bounds, self.color)
             };

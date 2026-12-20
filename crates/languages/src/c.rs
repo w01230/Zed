@@ -775,4 +775,121 @@ mod tests {
         assert!(captures.contains(&("FOO".into(), "preproc".into())));
         assert!(!captures.contains(&("42".into(), "preproc".into())));
     }
+
+    #[gpui::test]
+    async fn test_c_outline_structs_fields_and_variables(cx: &mut TestAppContext) {
+        let language = crate::language("c", tree_sitter_c::LANGUAGE.into());
+        let source = indoc! {"
+            struct ListNode {
+                struct ListNode *next;
+                struct ListNode *prev;
+            };
+
+            struct Task {
+                int id;
+                struct ListNode node;
+                struct Task *next;
+                unsigned int *sp;
+                char name[16];
+                unsigned int prio : 8;
+                void (*entry)(void *arg);
+                int x, y;
+            };
+
+            typedef struct {
+                int baudrate;
+                const char *port;
+            } UartConfig;
+
+            struct Reg {
+                union {
+                    unsigned int raw;
+                    struct {
+                        unsigned short lo;
+                        unsigned short hi;
+                    };
+                };
+                struct {
+                    int a;
+                    int b;
+                } named_anon;
+            };
+
+            struct {
+                int x;
+                int y;
+            } g_anon_var;
+
+            static struct Task g_idle_task;
+            struct Task *g_current_task = 0;
+            struct Task g_pool[4];
+
+            void schedule(struct Task *curr) {
+                struct ListNode local_node;
+                (void)curr;
+                (void)local_node;
+            }
+        "};
+
+        let buffer = cx.new(|cx| Buffer::local(source, cx).with_language(language, cx));
+        let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+        let outline = snapshot.outline(None);
+
+        let rendered: Vec<(usize, String, String)> = outline
+            .items
+            .iter()
+            .map(|item| {
+                let name = item
+                    .name_ranges
+                    .first()
+                    .and_then(|first| {
+                        let last = item.name_ranges.last()?;
+                        Some(item.text[first.start..last.end].to_string())
+                    })
+                    .unwrap_or_default();
+                (item.depth, item.text.to_string(), name)
+            })
+            .collect();
+
+        assert_eq!(
+            rendered,
+            vec![
+                (0, "struct ListNode".into(), "ListNode".into()),
+                (1, "struct ListNode *next".into(), "next".into()),
+                (1, "struct ListNode *prev".into(), "prev".into()),
+                (0, "struct Task".into(), "Task".into()),
+                (1, "int id".into(), "id".into()),
+                (1, "struct ListNode node".into(), "node".into()),
+                (1, "struct Task *next".into(), "next".into()),
+                (1, "unsigned int *sp".into(), "sp".into()),
+                (1, "char name".into(), "name".into()),
+                (1, "unsigned int prio".into(), "prio".into()),
+                (1, "void *entry ( )".into(), "entry".into()),
+                (1, "int x".into(), "x".into()),
+                (1, "int y".into(), "y".into()),
+                (0, "typedef UartConfig".into(), "UartConfig".into()),
+                (1, "struct".into(), "struct".into()),
+                (2, "int baudrate".into(), "baudrate".into()),
+                (2, "const char *port".into(), "port".into()),
+                (0, "struct Reg".into(), "Reg".into()),
+                (1, "union".into(), "union".into()),
+                (2, "unsigned int raw".into(), "raw".into()),
+                (2, "struct".into(), "struct".into()),
+                (3, "unsigned short lo".into(), "lo".into()),
+                (3, "unsigned short hi".into(), "hi".into()),
+                (1, "struct".into(), "struct".into()),
+                (2, "int a".into(), "a".into()),
+                (2, "int b".into(), "b".into()),
+                (1, "struct { named_anon".into(), "named_anon".into()),
+                (0, "struct".into(), "struct".into()),
+                (1, "int x".into(), "x".into()),
+                (1, "int y".into(), "y".into()),
+                (0, "struct { g_anon_var".into(), "g_anon_var".into()),
+                (0, "static struct Task g_idle_task".into(), "g_idle_task".into()),
+                (0, "struct Task *g_current_task".into(), "g_current_task".into()),
+                (0, "struct Task g_pool".into(), "g_pool".into()),
+                (0, "void schedule( )".into(), "schedule".into()),
+            ]
+        );
+    }
 }

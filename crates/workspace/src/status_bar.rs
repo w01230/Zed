@@ -149,8 +149,17 @@ impl Render for StatusBar {
             .w_full()
             .justify_between()
             .gap(DynamicSpacing::Base08.rems(cx))
-            .p(DynamicSpacing::Base04.rems(cx))
+            .map(|this| {
+                if cfg!(target_os = "macos") {
+                    this.h(px(24.)).px_2().py(px(1.)).text_ui_sm(cx)
+                } else {
+                    this.p(DynamicSpacing::Base04.rems(cx))
+                }
+            })
             .bg(cx.theme().colors().status_bar_background)
+            .when(cfg!(target_os = "macos") && !window.is_window_active(), |this| {
+                this.opacity(0.65)
+            })
             .map(|el| match window.window_decorations() {
                 Decorations::Server => el,
                 Decorations::Client { tiling, .. } => el

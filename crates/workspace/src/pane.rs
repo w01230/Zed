@@ -2915,7 +2915,8 @@ impl Pane {
                 detail: Some(detail),
                 selected: is_active,
                 preview: is_preview,
-                deemphasized: !self.has_focus(window, cx),
+                deemphasized: !self.has_focus(window, cx)
+                    || (cfg!(target_os = "macos") && !window.is_window_active()),
                 max_title_len: None,
                 truncate_title_middle: false,
             },
@@ -3057,11 +3058,20 @@ impl Pane {
                 this.drag_split_direction = None;
                 this.handle_external_paths_drop(paths, window, cx)
             }))
-            .start_slot::<Indicator>(indicator)
             .map(|this| {
+                let merge_indicator_into_close_slot = cfg!(target_os = "macos")
+                    && !is_pinned
+                    && !matches!(show_close_button, ShowCloseButton::Hidden);
+                let (start_indicator, merged_indicator) = if merge_indicator_into_close_slot {
+                    (None, indicator)
+                } else {
+                    (indicator, None)
+                };
+                let this = this.start_slot::<Indicator>(start_indicator);
+
                 let end_slot_action: &'static dyn Action;
                 let end_slot_tooltip_text: &'static str;
-                let end_slot = if is_pinned {
+                let end_slot_button = if is_pinned {
                     end_slot_action = &TogglePinTab;
                     end_slot_tooltip_text = "Unpin Tab";
                     IconButton::new("unpin tab", IconName::Pin)
@@ -3079,7 +3089,14 @@ impl Pane {
                     };
                     end_slot_tooltip_text = "Close Tab";
                     match show_close_button {
-                        ShowCloseButton::Always => IconButton::new("close tab", IconName::Close),
+                        ShowCloseButton::Always => {
+                            let button = IconButton::new("close tab", IconName::Close);
+                            if merged_indicator.is_some() {
+                                button.visible_on_hover("")
+                            } else {
+                                button
+                            }
+                        }
                         ShowCloseButton::Hover => {
                             IconButton::new("close tab", IconName::Close).visible_on_hover("")
                         }
@@ -3109,7 +3126,36 @@ impl Pane {
                         this.tooltip(Tooltip::text(end_slot_tooltip_text))
                     }
                 });
-                this.end_slot(end_slot)
+
+                if let Some(merged_indicator) = merged_indicator {
+                    this.end_slot(
+                        div()
+                            .relative()
+                            .size(px(16.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                h_flex()
+                                    .absolute()
+                                    .inset_0()
+                                    .items_center()
+                                    .justify_center()
+                                    .group_hover("", |style| style.invisible())
+                                    .child(merged_indicator),
+                            )
+                            .child(
+                                h_flex()
+                                    .absolute()
+                                    .inset_0()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(end_slot_button),
+                            ),
+                    )
+                } else {
+                    this.end_slot(end_slot_button)
+                }
             })
             .child(
                 h_flex()
@@ -3637,8 +3683,19 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Pane>,
     ) -> TabBar {
+        let has_nav_buttons = self.display_nav_history_buttons.unwrap_or_default();
+        let tab_bar_buttons = self.show_tab_bar_buttons.then(|| {
+            let render_tab_buttons = self.render_tab_bar_buttons.clone();
+            render_tab_buttons(self, window, cx)
+        });
+        let has_start_children = has_nav_buttons
+            || tab_bar_buttons
+                .as_ref()
+                .is_some_and(|(left_children, _)| left_children.is_some());
+
         tab_bar
             .when(self.has_macos_traffic_lights, |tab_bar| {
+                let has_accessory = self.traffic_light_accessory.is_some();
                 tab_bar.leading_child(ui::utils::apply_window_drag_handlers(
                     h_flex()
                         .id("pane-traffic-light-spacer")
@@ -3650,9 +3707,21 @@ impl Pane {
                         .pl(px(ui::utils::TRAFFIC_LIGHT_PADDING))
                         .items_center()
                         .overflow_hidden()
-                        .border_b_1()
-                        .border_r_1()
-                        .border_color(cx.theme().colors().border)
+                        .map(|spacer| {
+                            if cfg!(target_os = "macos") {
+                                spacer
+                                    .border_b_1()
+                                    .border_color(cx.theme().colors().border_variant)
+                                    .when(has_accessory || !has_start_children, |spacer| {
+                                        spacer.border_r_1()
+                                    })
+                            } else {
+                                spacer
+                                    .border_b_1()
+                                    .border_r_1()
+                                    .border_color(cx.theme().colors().border)
+                            }
+                        })
                         .when_some(self.traffic_light_accessory.clone(), |spacer, accessory| {
                             spacer.child(
                                 h_flex()
@@ -3667,24 +3736,15 @@ impl Pane {
                     true,
                 ))
             })
-            .when(
-                self.display_nav_history_buttons.unwrap_or_default(),
-                |tab_bar| {
-                    tab_bar
-                        .start_child(navigate_backward)
-                        .start_child(navigate_forward)
-                },
-            )
-            .map(|tab_bar| {
-                if self.show_tab_bar_buttons {
-                    let render_tab_buttons = self.render_tab_bar_buttons.clone();
-                    let (left_children, right_children) = render_tab_buttons(self, window, cx);
-                    tab_bar
-                        .start_children(left_children)
-                        .end_children(right_children)
-                } else {
-                    tab_bar
-                }
+            .when(has_nav_buttons, |tab_bar| {
+                tab_bar
+                    .start_child(navigate_backward)
+                    .start_child(navigate_forward)
+            })
+            .when_some(tab_bar_buttons, |tab_bar, (left_children, right_children)| {
+                tab_bar
+                    .start_children(left_children)
+                    .end_children(right_children)
             })
     }
 
@@ -3719,7 +3779,11 @@ impl Pane {
                     .when(is_scrollable && is_scrolled, |this| {
                         this.when(has_active_unpinned_tab, |this| this.border_r_2())
                             .when(!has_active_unpinned_tab, |this| this.border_r_1())
-                            .border_color(cx.theme().colors().border)
+                            .border_color(if cfg!(target_os = "macos") {
+                                cx.theme().colors().border_variant
+                            } else {
+                                cx.theme().colors().border
+                            })
                     })
             }))
             .child(self.render_unpinned_tabs_container(unpinned_tabs, tab_count, cx));
@@ -3843,7 +3907,11 @@ impl Pane {
             .h(Tab::container_height(cx))
             .flex_grow_1()
             .border_l_1()
-            .border_color(cx.theme().colors().border)
+            .border_color(if cfg!(target_os = "macos") {
+                cx.theme().colors().border_variant
+            } else {
+                cx.theme().colors().border
+            })
             // HACK: This empty child is currently necessary to force the drop target to appear
             // despite us setting a min width above.
             .child("")
@@ -4402,7 +4470,8 @@ fn default_render_tab_bar_buttons(
     window: &mut Window,
     cx: &mut Context<Pane>,
 ) -> (Option<AnyElement>, Option<AnyElement>) {
-    if !pane.has_focus(window, cx) && !pane.context_menu_focused(window, cx) {
+    let is_focused = pane.has_focus(window, cx) || pane.context_menu_focused(window, cx);
+    if !cfg!(target_os = "macos") && !is_focused {
         return (None, None);
     }
     let (can_clone, can_split_move) = match pane.active_item() {
@@ -4415,6 +4484,10 @@ fn default_render_tab_bar_buttons(
     let right_children = h_flex()
         // Instead we need to replicate the spacing from the [TabBar]'s `end_slot` here.
         .gap(DynamicSpacing::Base04.rems(cx))
+        .when(cfg!(target_os = "macos") && !is_focused, |this| {
+            this.opacity(0.4)
+                .group_hover("tab_bar", |style| style.opacity(1.0))
+        })
         .child(
             PopoverMenu::new("pane-tab-bar-popover-menu")
                 .trigger_with_tooltip(
@@ -4721,7 +4794,46 @@ impl Render for Pane {
                                     },
                                 ));
                             if has_worktrees || !self.should_display_welcome_page {
-                                placeholder
+                                if cfg!(target_os = "macos") && has_worktrees {
+                                    let colors = cx.theme().colors();
+                                    let shortcut_row = |label: &'static str, keys: &'static str| {
+                                        h_flex()
+                                            .w(px(210.))
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                Label::new(label)
+                                                    .size(LabelSize::Small)
+                                                    .color(Color::Muted),
+                                            )
+                                            .child(
+                                                gpui::div()
+                                                    .px(px(6.))
+                                                    .py(px(1.))
+                                                    .rounded_sm()
+                                                    .border_1()
+                                                    .border_color(colors.border_variant)
+                                                    .bg(colors.surface_background.opacity(0.5))
+                                                    .child(
+                                                        Label::new(keys)
+                                                            .size(LabelSize::XSmall)
+                                                            .color(Color::Muted),
+                                                    ),
+                                            )
+                                    };
+                                    placeholder.child(
+                                        v_flex()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .opacity(0.55)
+                                            .child(shortcut_row("Open File", "⌘P"))
+                                            .child(shortcut_row("Command Palette", "⌘⇧P"))
+                                            .child(shortcut_row("New File", "⌘N"))
+                                            .child(shortcut_row("Search Project", "⌘⇧F")),
+                                    )
+                                } else {
+                                    placeholder
+                                }
                             } else {
                                 if self.welcome_page.is_none() {
                                     let workspace = self.workspace.clone();

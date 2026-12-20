@@ -731,4 +731,53 @@ mod tests {
         assert!(captures.contains(&("FOO".into(), "preproc".into())));
         assert!(!captures.contains(&("42".into(), "preproc".into())));
     }
+
+    #[gpui::test]
+    async fn test_cpp_outline_structs_fields_and_variables(cx: &mut TestAppContext) {
+        let language = crate::language("cpp", tree_sitter_cpp::LANGUAGE.into());
+        let source = indoc! {"
+            struct Node {
+                struct Node *next;
+                char name[16];
+                void (*callback)(int code);
+                void reset();
+            };
+
+            static struct Node g_root;
+            struct Node *g_head = nullptr;
+        "};
+
+        let buffer = cx.new(|cx| Buffer::local(source, cx).with_language(language, cx));
+        let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+        let outline = snapshot.outline(None);
+
+        let rendered: Vec<(usize, String)> = outline
+            .items
+            .iter()
+            .map(|item| {
+                let name = item
+                    .name_ranges
+                    .first()
+                    .and_then(|first| {
+                        let last = item.name_ranges.last()?;
+                        Some(item.text[first.start..last.end].to_string())
+                    })
+                    .unwrap_or_default();
+                (item.depth, name)
+            })
+            .collect();
+
+        assert_eq!(
+            rendered,
+            vec![
+                (0, "Node".into()),
+                (1, "next".into()),
+                (1, "name".into()),
+                (1, "callback".into()),
+                (1, "reset".into()),
+                (0, "g_root".into()),
+                (0, "g_head".into()),
+            ]
+        );
+    }
 }

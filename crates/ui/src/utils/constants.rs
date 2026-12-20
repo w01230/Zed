@@ -20,11 +20,8 @@ pub fn traffic_light_position_for_title_bar_height(title_bar_height: Pixels) -> 
 
 /// Computes the macOS traffic light origin vertically centered inside a compact top row
 /// (e.g. TabBar, Left Dock header, or Sidebar header) when the title bar is hidden.
-///
-/// Accounts for the 1px top border/margin that aligns the top row with the workspace frame.
 pub fn traffic_light_position_for_compact_bar_height(bar_height: Pixels) -> Point<Pixels> {
-    let y =
-        ((bar_height - px(STANDARD_MACOS_TRAFFIC_LIGHT_BUTTON_HEIGHT)) / 2.0 + px(1.)).max(px(6.));
+    let y = ((bar_height - px(STANDARD_MACOS_TRAFFIC_LIGHT_BUTTON_HEIGHT)) / 2.0).max(px(6.));
     point(px(DEFAULT_TRAFFIC_LIGHT_POSITION_X), y)
 }
 

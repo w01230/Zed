@@ -6,8 +6,7 @@ use anyhow::Context as _;
 use collections::{HashMap, HashSet};
 use futures::FutureExt as _;
 use futures::future::{Shared, join_all};
-use gpui::{AppContext as _, AsyncApp, Context, Entity, Task};
-use itertools::Itertools;
+use gpui::{App, AppContext as _, AsyncApp, Context, Entity, Task};
 use language::{Buffer, BufferSnapshot, OutlineItem};
 use lsp::LanguageServerId;
 use rpc::{TypedEnvelope, proto};
@@ -90,6 +89,20 @@ impl LspStore {
         Ok(proto::Ack {})
     }
 
+    pub fn has_capable_document_symbols_server(
+        &self,
+        buffer: &Entity<Buffer>,
+        cx: &mut App,
+    ) -> bool {
+        if self.upstream_client().is_some() {
+            self.is_capable_for_proto_request(buffer, &GetDocumentSymbols, cx)
+        } else {
+            !self
+                .language_server_ids_for_request(buffer, &GetDocumentSymbols, cx)
+                .is_empty()
+        }
+    }
+
     /// Returns a task that resolves to the document symbol outline items for
     /// the given buffer.
     ///
@@ -122,16 +135,10 @@ impl LspStore {
                     Some(missing_servers) => servers_to_query = Some(missing_servers),
                     None => {
                         let snapshot = buffer.read(cx).snapshot();
-                        return Task::ready(
-                            cached
-                                .symbols
-                                .values()
-                                .flatten()
-                                .unique()
-                                .cloned()
-                                .sorted_by(|a, b| a.range.start.cmp(&b.range.start, &snapshot))
-                                .collect(),
-                        );
+                        return Task::ready(merge_document_symbols(
+                            cached.symbols.values(),
+                            &snapshot,
+                        ));
                     }
                 }
             }
@@ -227,14 +234,7 @@ impl LspStore {
                                     doc_symbols.fetched_servers = queried_servers;
                                 }
                             }
-                            doc_symbols
-                                .symbols
-                                .values()
-                                .flatten()
-                                .unique()
-                                .cloned()
-                                .sorted_by(|a, b| a.range.start.cmp(&b.range.start, &snapshot))
-                                .collect()
+                            merge_document_symbols(doc_symbols.symbols.values(), &snapshot)
                         })
                         .map_err(Arc::new)
                 }
@@ -328,13 +328,51 @@ impl LspStore {
     }
 }
 
+fn merge_document_symbols<'a>(
+    server_symbol_lists: impl IntoIterator<Item = &'a Vec<OutlineItem<Anchor>>>,
+    snapshot: &BufferSnapshot,
+) -> Vec<OutlineItem<Anchor>> {
+    // Keep each parent symbol contiguous with its nested descendants so sorting
+    // sibling items sharing the same start position (e.g. C anonymous structs
+    // and their variable declarations) never detaches children from their parent.
+    let mut subtrees: Vec<&'a [OutlineItem<Anchor>]> = Vec::new();
+    for list in server_symbol_lists {
+        let mut start = 0;
+        while start < list.len() {
+            let root_depth = list[start].depth;
+            let mut end = start + 1;
+            while end < list.len() && list[end].depth > root_depth {
+                end += 1;
+            }
+            subtrees.push(&list[start..end]);
+            start = end;
+        }
+    }
+
+    subtrees.sort_by(|left, right| left[0].range.start.cmp(&right[0].range.start, snapshot));
+
+    let mut seen = HashSet::default();
+    let mut merged = Vec::new();
+    for subtree in subtrees {
+        for item in subtree {
+            if seen.insert(item) {
+                merged.push(item.clone());
+            }
+        }
+    }
+    merged
+}
+
 fn flatten_document_symbols(
     symbols: &[DocumentSymbol],
     snapshot: &BufferSnapshot,
     depth: usize,
     output: &mut Vec<OutlineItem<Anchor>>,
 ) {
-    for symbol in symbols {
+    let mut ordered: Vec<&DocumentSymbol> = symbols.iter().collect();
+    ordered.sort_by(|left, right| left.range.start.0.cmp(&right.range.start.0));
+
+    for symbol in ordered {
         let name = super::collapse_newlines(&symbol.name, " ");
 
         let start = snapshot.clip_point_utf16(symbol.range.start, Bias::Right);
@@ -363,6 +401,12 @@ fn flatten_document_symbols(
             name_ranges,
             body_range: None,
             annotation_range: None,
+            kind: Some(symbol.kind),
+            detail: symbol
+                .detail
+                .as_deref()
+                .map(|detail| super::collapse_newlines(detail, " ").into()),
+            deprecated: symbol.deprecated,
         });
 
         if !symbol.children.is_empty() {
@@ -427,7 +471,9 @@ mod tests {
         use text::PointUtf16;
         DocumentSymbol {
             name: name.to_string(),
+            detail: None,
             kind: lsp_to_symbol_kind(kind),
+            deprecated: false,
             range: Unclipped(PointUtf16::new(range.start.0, range.start.1))
                 ..Unclipped(PointUtf16::new(range.end.0, range.end.1)),
             selection_range: Unclipped(PointUtf16::new(
@@ -603,5 +649,125 @@ mod tests {
         assert_eq!(items[1].text, "a b");
         assert_eq!(items[2].text, "a b");
         assert_eq!(items[3].text, "a b");
+    }
+
+    #[gpui::test]
+    async fn test_merge_document_symbols_preserves_anonymous_struct_children(
+        cx: &mut TestAppContext,
+    ) {
+        let buffer = cx.new(|cx| {
+            Buffer::local(
+                concat!(
+                    "struct Reg {\n",
+                    "    struct {\n",
+                    "        int a;\n",
+                    "        int b;\n",
+                    "    } named_anon;\n",
+                    "};\n",
+                    "struct {\n",
+                    "    int x;\n",
+                    "    int y;\n",
+                    "} g_anon_var;\n",
+                ),
+                cx,
+            )
+        });
+
+        let symbols = vec![
+            make_symbol(
+                "Reg",
+                lsp::SymbolKind::CLASS,
+                (0, 0)..(5, 1),
+                (0, 7)..(0, 10),
+                vec![
+                    make_symbol(
+                        "(anonymous struct)",
+                        lsp::SymbolKind::CLASS,
+                        (1, 4)..(4, 5),
+                        (1, 4)..(1, 10),
+                        vec![
+                            make_symbol(
+                                "a",
+                                lsp::SymbolKind::FIELD,
+                                (2, 8)..(2, 13),
+                                (2, 12)..(2, 13),
+                                vec![],
+                            ),
+                            make_symbol(
+                                "b",
+                                lsp::SymbolKind::FIELD,
+                                (3, 8)..(3, 13),
+                                (3, 12)..(3, 13),
+                                vec![],
+                            ),
+                        ],
+                    ),
+                    make_symbol(
+                        "named_anon",
+                        lsp::SymbolKind::FIELD,
+                        (1, 4)..(4, 16),
+                        (4, 6)..(4, 16),
+                        vec![],
+                    ),
+                ],
+            ),
+            make_symbol(
+                "(anonymous struct)",
+                lsp::SymbolKind::CLASS,
+                (6, 0)..(9, 1),
+                (6, 0)..(6, 6),
+                vec![
+                    make_symbol(
+                        "x",
+                        lsp::SymbolKind::FIELD,
+                        (7, 4)..(7, 9),
+                        (7, 8)..(7, 9),
+                        vec![],
+                    ),
+                    make_symbol(
+                        "y",
+                        lsp::SymbolKind::FIELD,
+                        (8, 4)..(8, 9),
+                        (8, 8)..(8, 9),
+                        vec![],
+                    ),
+                ],
+            ),
+            make_symbol(
+                "g_anon_var",
+                lsp::SymbolKind::VARIABLE,
+                (6, 0)..(9, 12),
+                (9, 2)..(9, 12),
+                vec![],
+            ),
+        ];
+
+        let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+        let mut flattened = Vec::new();
+        flatten_document_symbols(&symbols, &snapshot, 0, &mut flattened);
+        let merged = merge_document_symbols([&flattened], &snapshot);
+
+        let summary: Vec<(usize, &str)> = merged
+            .iter()
+            .map(|item| {
+                let first = item.name_ranges.first().cloned().unwrap_or(0..item.text.len());
+                (item.depth, &item.text[first])
+            })
+            .collect();
+
+        assert_eq!(
+            summary,
+            vec![
+                (0, "Reg"),
+                (1, "(anonymous struct)"),
+                (2, "a"),
+                (2, "b"),
+                (1, "named_anon"),
+                (0, "(anonymous struct)"),
+                (1, "x"),
+                (1, "y"),
+                (0, "g_anon_var"),
+            ]
+        );
     }
 }

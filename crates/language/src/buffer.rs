@@ -4859,6 +4859,9 @@ impl BufferSnapshot {
                         ..Point::new(annotation_range.end, self.line_len(annotation_range.end));
                     range_callback(self, point_range)
                 }),
+                kind: item.kind,
+                detail: item.detail,
+                deprecated: item.deprecated,
             });
             item_ends_stack.push(item.range.end);
         }
@@ -4998,6 +5001,9 @@ impl BufferSnapshot {
             name_ranges,
             body_range: open_point.zip(close_point).map(|(start, end)| start..end),
             annotation_range: None,
+            kind: None,
+            detail: None,
+            deprecated: false,
         })
     }
 

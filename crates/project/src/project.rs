@@ -927,7 +927,9 @@ pub struct Symbol {
 #[derive(Clone, Debug)]
 pub struct DocumentSymbol {
     pub name: String,
+    pub detail: Option<String>,
     pub kind: language::SymbolKind,
+    pub deprecated: bool,
     pub range: Range<Unclipped<PointUtf16>>,
     pub selection_range: Range<Unclipped<PointUtf16>>,
     pub children: Vec<DocumentSymbol>,

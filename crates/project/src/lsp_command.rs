@@ -2645,19 +2645,37 @@ impl LspCommand for GetDocumentSymbols {
         let symbols = match lsp_symbols {
             lsp::DocumentSymbolResponse::Flat(symbol_information) => symbol_information
                 .into_iter()
-                .map(|lsp_symbol| DocumentSymbol {
-                    name: lsp_symbol.name,
-                    kind: lsp_to_symbol_kind(lsp_symbol.kind),
-                    range: range_from_lsp(lsp_symbol.location.range),
-                    selection_range: range_from_lsp(lsp_symbol.location.range),
-                    children: Vec::new(),
+                .map(|lsp_symbol| {
+                    #[allow(deprecated)]
+                    let deprecated = lsp_symbol
+                        .tags
+                        .as_ref()
+                        .is_some_and(|tags| tags.contains(&lsp::SymbolTag::DEPRECATED))
+                        || lsp_symbol.deprecated.unwrap_or(false);
+                    DocumentSymbol {
+                        name: lsp_symbol.name,
+                        detail: None,
+                        kind: lsp_to_symbol_kind(lsp_symbol.kind),
+                        deprecated,
+                        range: range_from_lsp(lsp_symbol.location.range),
+                        selection_range: range_from_lsp(lsp_symbol.location.range),
+                        children: Vec::new(),
+                    }
                 })
                 .collect(),
             lsp::DocumentSymbolResponse::Nested(nested_responses) => {
                 fn convert_symbol(lsp_symbol: lsp::DocumentSymbol) -> DocumentSymbol {
+                    #[allow(deprecated)]
+                    let deprecated = lsp_symbol
+                        .tags
+                        .as_ref()
+                        .is_some_and(|tags| tags.contains(&lsp::SymbolTag::DEPRECATED))
+                        || lsp_symbol.deprecated.unwrap_or(false);
                     DocumentSymbol {
                         name: lsp_symbol.name,
+                        detail: lsp_symbol.detail.filter(|detail| !detail.trim().is_empty()),
                         kind: lsp_to_symbol_kind(lsp_symbol.kind),
+                        deprecated,
                         range: range_from_lsp(lsp_symbol.range),
                         selection_range: range_from_lsp(lsp_symbol.selection_range),
                         children: lsp_symbol
@@ -2766,7 +2784,9 @@ impl LspCommand for GetDocumentSymbols {
 
                 Ok(DocumentSymbol {
                     name: serialized_symbol.name,
+                    detail: None,
                     kind,
+                    deprecated: false,
                     range: Unclipped(PointUtf16::new(start.row, start.column))
                         ..Unclipped(PointUtf16::new(end.row, end.column)),
                     selection_range: Unclipped(PointUtf16::new(

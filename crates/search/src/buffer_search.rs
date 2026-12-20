@@ -210,12 +210,24 @@ impl Render for BufferSearchBar {
         let in_replace = self.replacement_editor.focus_handle(cx).is_focused(window);
 
         let theme_colors = cx.theme().colors();
-        let query_border = if self.query_error.is_some() {
-            Color::Error.color(cx)
+        let in_query = self.query_editor.focus_handle(cx).is_focused(window);
+        let default_border = if cfg!(target_os = "macos") {
+            theme_colors.border_variant
         } else {
             theme_colors.border
         };
-        let replacement_border = theme_colors.border;
+        let query_border = if self.query_error.is_some() {
+            Color::Error.color(cx)
+        } else if cfg!(target_os = "macos") && in_query {
+            theme_colors.border_focused
+        } else {
+            default_border
+        };
+        let replacement_border = if cfg!(target_os = "macos") && in_replace {
+            theme_colors.border_focused
+        } else {
+            default_border
+        };
 
         let container_width = window.viewport_size().width;
         let input_width = SearchInputWidth::calc_width(container_width);
@@ -230,11 +242,19 @@ impl Render for BufferSearchBar {
         };
 
         let query_column = input_style
-            .child(div().flex_1().min_w_0().py_1().child(render_text_input(
-                &self.query_editor,
-                color_override,
-                cx,
-            )))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .map(|this| {
+                        if cfg!(target_os = "macos") {
+                            this.py_0p5()
+                        } else {
+                            this.py_1()
+                        }
+                    })
+                    .child(render_text_input(&self.query_editor, color_override, cx)),
+            )
             .child(
                 h_flex()
                     .flex_none()

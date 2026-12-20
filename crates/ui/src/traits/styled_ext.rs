@@ -3,9 +3,21 @@ use gpui::{App, Styled, hsla};
 use crate::ElevationIndex;
 use crate::prelude::*;
 
+fn elevation_radius(index: ElevationIndex) -> Pixels {
+    if cfg!(target_os = "macos") {
+        match index {
+            ElevationIndex::ModalSurface => px(12.),
+            ElevationIndex::ElevatedSurface => px(10.),
+            _ => px(8.),
+        }
+    } else {
+        px(8.)
+    }
+}
+
 fn elevated<E: Styled>(this: E, cx: &App, index: ElevationIndex) -> E {
     this.bg(cx.theme().colors().elevated_surface_background)
-        .rounded_lg()
+        .rounded(elevation_radius(index))
         .border_1()
         .border_color(cx.theme().colors().border_variant)
         .shadow(index.shadow(cx))
@@ -13,7 +25,7 @@ fn elevated<E: Styled>(this: E, cx: &App, index: ElevationIndex) -> E {
 
 fn elevated_borderless<E: Styled>(this: E, cx: &mut App, index: ElevationIndex) -> E {
     this.bg(cx.theme().colors().elevated_surface_background)
-        .rounded_lg()
+        .rounded(elevation_radius(index))
         .shadow(index.shadow(cx))
 }
 

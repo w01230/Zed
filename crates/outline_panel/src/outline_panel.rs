@@ -15,15 +15,18 @@ use file_icons::FileIcons;
 use fuzzy::{StringMatch, StringMatchCandidate, match_strings};
 use git::status::{FileStatus, GitSummary};
 use gpui::{
-    Action, AnyElement, App, AppContext as _, AsyncWindowContext, Bounds, ClipboardItem, Context,
-    DismissEvent, Div, ElementId, Entity, EventEmitter, FocusHandle, Focusable, HighlightStyle,
-    InteractiveElement, IntoElement, KeyContext, ListHorizontalSizingBehavior, ListSizingBehavior,
-    MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, ScrollStrategy,
-    SharedString, Stateful, StatefulInteractiveElement as _, Styled, Subscription, Task,
-    UniformListScrollHandle, WeakEntity, Window, actions, anchored, deferred, div, point, px, size,
-    uniform_list,
+    Action, Anchor as PopoverAnchor, AnyElement, AnyView, App, AppContext as _, AsyncWindowContext,
+    Bounds, BoxShadow, ClipboardItem, Context, DismissEvent, Div, ElementId, Entity, EventEmitter,
+    FocusHandle, Focusable, FontWeight, HighlightStyle, Hsla, InteractiveElement, IntoElement,
+    KeyContext, ListHorizontalSizingBehavior, ListSizingBehavior, MouseButton, MouseDownEvent,
+    ParentElement, Pixels, Point, Render, ScrollStrategy, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled, Subscription, Task, UniformListScrollHandle,
+    WeakEntity, Window, actions, anchored, deferred, div, hsla, point, px, size, uniform_list,
 };
-use language::{Anchor, BufferId, BufferSnapshot, DiskState, OffsetRangeExt, OutlineItem};
+use language::{
+    Anchor, BufferId, BufferSnapshot, DiagnosticSeverity, DiskState, OffsetRangeExt, OutlineItem,
+    SymbolKind, ToPoint,
+};
 use language::{LanguageAwareStyling, language_settings::LanguageSettings};
 
 use menu::{Cancel, SelectFirst, SelectLast, SelectNext, SelectPrevious};
@@ -43,13 +46,14 @@ use outline_panel_settings::{DockSide, FolderIndicator, OutlinePanelSettings, Sh
 use project::{File, Fs, Project, ProjectPath};
 use search::{BufferSearchBar, ProjectSearchView};
 use serde::{Deserialize, Serialize};
-use settings::{Settings, SettingsStore};
-use theme::{GlobalTheme, SyntaxTheme};
+use settings::{Settings, SettingsStore, update_settings_file};
+use smallvec::SmallVec;
+use theme::{Appearance, GlobalTheme, SyntaxTheme};
 use theme_settings::ThemeSettings;
 use ui::{
     ContextMenu, FluentBuilder, HighlightedLabel, IconButton, IconButtonShape, IndentGuideColors,
-    IndentGuideLayout, KeyBinding, ListItem, ScrollAxes, Scrollbars, Tab, Tooltip, WithScrollbar,
-    prelude::*,
+    IndentGuideLayout, KeyBinding, ListItem, PopoverMenu, ScrollAxes, Scrollbars, StickyCandidate,
+    Tab, TintColor, Tooltip, WithScrollbar, prelude::*,
 };
 use util::{RangeExt, ResultExt, TryFutureExt, debug_panic, rel_path::RelPath};
 use workspace::{
@@ -69,6 +73,8 @@ actions!(
         CollapseAllEntries,
         /// Collapses the currently selected entry.
         CollapseSelectedEntry,
+        /// Copies the name of the selected outline symbol.
+        CopySymbolName,
         /// Expands all entries in the outline tree.
         ExpandAllEntries,
         /// Expands the currently selected entry.
@@ -91,8 +97,16 @@ actions!(
         ScrollCursorBottom,
         /// Selects the parent of the current entry.
         SelectParent,
+        /// Sorts outline symbols by symbol kind.
+        SortByKind,
+        /// Sorts outline symbols alphabetically by name.
+        SortByName,
+        /// Sorts outline symbols by source position.
+        SortByPosition,
         /// Toggles the pin status of the active editor.
         ToggleActiveEditorPin,
+        /// Toggles whether the outline panel automatically follows the editor cursor.
+        ToggleFollowCursor,
         /// Toggles showing symbols, excerpts and search matches for multi-buffer views.
         ToggleSymbols,
         /// Unfolds the selected directory.
@@ -110,6 +124,36 @@ const UPDATE_DEBOUNCE: Duration = Duration::from_millis(50);
 type Outline = OutlineItem<language::Anchor>;
 type OutlineChildren = HashMap<(Range<Anchor>, usize), bool>;
 type HighlightStyleData = Arc<OnceLock<Vec<(Range<usize>, HighlightStyle)>>>;
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+enum OutlineSortMode {
+    #[default]
+    Position,
+    Name,
+    Kind,
+}
+
+impl OutlineSortMode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Position => "Position",
+            Self::Name => "Name",
+            Self::Kind => "Category",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StickyOutlineCandidate {
+    index: usize,
+    depth: usize,
+}
+
+impl StickyCandidate for StickyOutlineCandidate {
+    fn depth(&self) -> usize {
+        self.depth
+    }
+}
 
 pub struct OutlinePanel {
     fs: Arc<dyn Fs>,
@@ -148,6 +192,8 @@ pub struct OutlinePanel {
     default_depth_applied_buffers: HashSet<BufferId>,
     outline_children_cache: HashMap<BufferId, OutlineChildren>,
     hide_symbols_override: Option<bool>,
+    sort_mode: OutlineSortMode,
+    sticky_items_count: usize,
 }
 
 #[derive(Debug)]
@@ -999,6 +1045,8 @@ pub enum Event {
 #[derive(Serialize, Deserialize)]
 struct SerializedOutlinePanel {
     active: Option<bool>,
+    #[serde(default)]
+    sort_mode: OutlineSortMode,
 }
 
 pub fn init(cx: &mut App) {
@@ -1115,6 +1163,12 @@ impl OutlinePanel {
 
             let icons_subscription = cx.observe_global::<FileIcons>(|_, cx| {
                 cx.notify();
+            });
+
+            let diagnostics_subscription = cx.subscribe(&project, |_, _, event, cx| {
+                if matches!(event, project::Event::DiagnosticsUpdated { .. }) {
+                    cx.notify();
+                }
             });
 
             let theme_subscription =
@@ -1284,12 +1338,15 @@ impl OutlinePanel {
                     theme_subscription,
                     settings_subscription,
                     icons_subscription,
+                    diagnostics_subscription,
                     focus_subscription,
                     workspace_subscription,
                     filter_update_subscription,
                 ],
                 outline_children_cache: HashMap::default(),
                 hide_symbols_override: None,
+                sort_mode: serialized.map(|s| s.sort_mode).unwrap_or_default(),
+                sticky_items_count: 0,
             };
             if let Some((item, editor)) = workspace_active_editor(workspace, cx) {
                 outline_panel.replace_active_editor(item, editor, window, cx);
@@ -1318,12 +1375,13 @@ impl OutlinePanel {
             return;
         };
         let active = self.active.then_some(true);
+        let sort_mode = self.sort_mode;
         let kvp = KeyValueStore::global(cx);
         self.pending_serialization = cx.background_spawn(
             async move {
                 kvp.write_kvp(
                     serialization_key,
-                    serde_json::to_string(&SerializedOutlinePanel { active })?,
+                    serde_json::to_string(&SerializedOutlinePanel { active, sort_mode })?,
                 )
                 .await?;
                 anyhow::Ok(())
@@ -1712,8 +1770,12 @@ impl OutlinePanel {
                     })
                 }
                 PanelEntry::Outline(OutlineEntry::Outline(outline)) => {
-                    previous_entries.find(|entry| {
-                        if let PanelEntry::Outline(OutlineEntry::Excerpt(excerpt)) = entry {
+                    previous_entries.find(|entry| match entry {
+                        PanelEntry::Outline(OutlineEntry::Outline(candidate)) => {
+                            candidate.range.start.buffer_id == outline.range.start.buffer_id
+                                && candidate.depth < outline.depth
+                        }
+                        PanelEntry::Outline(OutlineEntry::Excerpt(excerpt)) => {
                             if outline.range.start.buffer_id != excerpt.context.start.buffer_id {
                                 return false;
                             }
@@ -1724,9 +1786,8 @@ impl OutlinePanel {
                             };
                             excerpt.contains(&outline.range.start, &buffer_snapshot)
                                 || excerpt.contains(&outline.range.end, &buffer_snapshot)
-                        } else {
-                            false
                         }
+                        _ => false,
                     })
                 }
                 PanelEntry::Search(_) => {
@@ -1786,6 +1847,65 @@ impl OutlinePanel {
         cx: &mut Context<Self>,
     ) {
         self.select_entry(entry.clone(), true, window, cx);
+        if let PanelEntry::Outline(OutlineEntry::Outline(_)) = &entry {
+            let follow_cursor = OutlinePanelSettings::get_global(cx).auto_reveal_entries;
+            let sort_mode = self.sort_mode;
+            let context_menu = ContextMenu::build(window, cx, |menu, _, _| {
+                menu.context(self.focus_handle.clone())
+                    .action("Go to Symbol", Box::new(OpenSelectedEntry))
+                    .action("Copy Symbol Name", Box::new(CopySymbolName))
+                    .separator()
+                    .action("Collapse All", Box::new(CollapseAllEntries))
+                    .action("Expand All", Box::new(ExpandAllEntries))
+                    .separator()
+                    .toggleable_entry(
+                        "Follow Cursor",
+                        follow_cursor,
+                        ui::IconPosition::Start,
+                        Some(Box::new(ToggleFollowCursor)),
+                        |window, cx| {
+                            window.dispatch_action(Box::new(ToggleFollowCursor), cx);
+                        },
+                    )
+                    .separator()
+                    .toggleable_entry(
+                        "Sort by Position",
+                        sort_mode == OutlineSortMode::Position,
+                        ui::IconPosition::Start,
+                        Some(Box::new(SortByPosition)),
+                        |window, cx| {
+                            window.dispatch_action(Box::new(SortByPosition), cx);
+                        },
+                    )
+                    .toggleable_entry(
+                        "Sort by Name",
+                        sort_mode == OutlineSortMode::Name,
+                        ui::IconPosition::Start,
+                        Some(Box::new(SortByName)),
+                        |window, cx| {
+                            window.dispatch_action(Box::new(SortByName), cx);
+                        },
+                    )
+                    .toggleable_entry(
+                        "Sort by Category",
+                        sort_mode == OutlineSortMode::Kind,
+                        ui::IconPosition::Start,
+                        Some(Box::new(SortByKind)),
+                        |window, cx| {
+                            window.dispatch_action(Box::new(SortByKind), cx);
+                        },
+                    )
+            });
+            window.focus(&context_menu.focus_handle(cx), cx);
+            let subscription =
+                cx.subscribe(&context_menu, |outline_panel, _, _: &DismissEvent, cx| {
+                    outline_panel.context_menu.take();
+                    cx.notify();
+                });
+            self.context_menu = Some((context_menu, position, subscription));
+            cx.notify();
+            return;
+        }
         let is_root = match &entry {
             PanelEntry::Fs(FsEntry::File(FsEntryFile { entry, .. }))
             | PanelEntry::Fs(FsEntry::Directory(FsEntryDirectory { entry, .. })) => {
@@ -2420,6 +2540,12 @@ impl OutlinePanel {
                                     || !(excerpt.contains(&range.start, &snapshot)
                                         || excerpt.contains(&range.end, &snapshot))
                             }
+                            CollapsedEntry::Outline(collapsed_range) => {
+                                collapsed_range.start.buffer_id != buffer_id
+                                    || collapsed_range == &range
+                                    || !(collapsed_range.start.cmp(&range.start, &snapshot).is_le()
+                                        && collapsed_range.end.cmp(&range.start, &snapshot).is_gt())
+                            }
                             _ => true,
                         });
                     }
@@ -2522,7 +2648,7 @@ impl OutlinePanel {
         let buffer_snapshot = self.buffer_snapshot_for_id(range.context.start.buffer_id, cx)?;
         let excerpt_range = range.context.to_point(&buffer_snapshot);
         Some(format!(
-            "Lines {}- {}",
+            "Lines {}-{}",
             excerpt_range.start.row + 1,
             excerpt_range.end.row + 1,
         ))
@@ -2540,15 +2666,6 @@ impl OutlinePanel {
             "{:?}|{:?}",
             outline.range, outline.text,
         )));
-
-        let label_element = outline::render_item(
-            &outline,
-            string_match
-                .map(|string_match| string_match.ranges().collect::<Vec<_>>())
-                .unwrap_or_default(),
-            cx,
-        )
-        .into_any_element();
 
         let is_active = match self.selected_entry() {
             Some(PanelEntry::Outline(OutlineEntry::Outline(selected))) => outline == selected,
@@ -2568,24 +2685,223 @@ impl OutlinePanel {
             .collapsed_entries
             .contains(&CollapsedEntry::Outline(outline.range.clone()));
 
-        let icon = if has_children {
+        if !cfg!(target_os = "macos") {
+            let label_element = outline::render_item(
+                outline,
+                string_match
+                    .map(|string_match| string_match.ranges().collect::<Vec<_>>())
+                    .unwrap_or_default(),
+                cx,
+            )
+            .into_any_element();
+
+            let icon = if has_children {
+                self.chevron_toggle(
+                    PanelEntry::Outline(OutlineEntry::Outline(outline.clone())),
+                    is_expanded,
+                    entry_label_color(is_active),
+                    cx,
+                )
+            } else {
+                empty_icon()
+            };
+
+            return self.entry_element(
+                PanelEntry::Outline(OutlineEntry::Outline(outline.clone())),
+                item_id,
+                depth,
+                icon,
+                is_active,
+                label_element,
+                window,
+                cx,
+            );
+        }
+
+        let buffer_snapshot = self.buffer_snapshot_for_id(outline.range.start.buffer_id, cx);
+        let parent_kind =
+            self.parent_outline_kind_for_entry(outline, depth, buffer_snapshot.as_ref());
+        let kind = effective_symbol_kind(outline, buffer_snapshot.as_ref(), parent_kind);
+        let (symbol_icon_name, symbol_icon_color) = symbol_icon_and_color(kind, cx);
+        let display = extract_symbol_display(outline, buffer_snapshot.as_ref());
+        let diagnostics = symbol_diagnostics(outline, buffer_snapshot.as_ref());
+
+        let tooltip_border = cx.theme().colors().border_variant;
+        let error_color = cx.theme().status().error;
+        let warning_color = cx.theme().status().warning;
+        let is_container = is_container_symbol_kind(kind);
+
+        let name_color = match diagnostics {
+            Some((DiagnosticSeverity::ERROR, _)) => Color::Custom(error_color),
+            Some((DiagnosticSeverity::WARNING, _)) => Color::Custom(warning_color),
+            _ if is_active || is_container => Color::Default,
+            _ => Color::Muted,
+        };
+
+        let adjusted_positions: Vec<usize> = string_match
+            .map(|matched| {
+                matched
+                    .positions
+                    .iter()
+                    .filter_map(|&pos| {
+                        let adjusted = pos.checked_sub(display.name_offset_in_text)?;
+                        (adjusted < display.name.len()).then_some(adjusted)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let name_element = HighlightedLabel::new(display.name.clone(), adjusted_positions)
+            .size(LabelSize::Custom(rems_from_px(12.5_f32)))
+            .color(name_color)
+            .when(is_container, |label| label.weight(FontWeight::MEDIUM))
+            .when(outline.deprecated, |label| label.strikethrough())
+            .single_line()
+            .truncate();
+
+        let label_element = h_flex()
+            .min_w_0()
+            .flex_1()
+            .items_center()
+            .gap(px(6.))
+            .overflow_hidden()
+            .child(div().flex_shrink_0().max_w_full().overflow_hidden().child(name_element))
+            .when_some(display.detail.clone(), |row, detail| {
+                row.child(
+                    div().min_w_0().flex_1().overflow_hidden().child(
+                        Label::new(detail)
+                            .size(LabelSize::Custom(rems_from_px(11.5_f32)))
+                            .color(Color::Muted)
+                            .alpha(0.72)
+                            .single_line()
+                            .truncate(),
+                    ),
+                )
+            })
+            .into_any_element();
+
+        let chevron_element = if has_children {
             self.chevron_toggle(
                 PanelEntry::Outline(OutlineEntry::Outline(outline.clone())),
                 is_expanded,
-                entry_label_color(is_active),
+                Color::Muted,
                 cx,
             )
         } else {
-            empty_icon()
+            div().w(px(16.)).h(px(16.)).flex_none().into_any_element()
         };
 
-        self.entry_element(
+        let symbol_icon_element = h_flex()
+            .size(px(16.))
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .child(
+                Icon::new(symbol_icon_name)
+                    .size(IconSize::Custom(rems_from_px(14_f32)))
+                    .color(Color::Custom(symbol_icon_color)),
+            );
+
+        let icon = h_flex()
+            .flex_none()
+            .items_center()
+            .gap(px(2.))
+            .child(chevron_element)
+            .child(symbol_icon_element)
+            .into_any_element();
+
+        let end_slot = diagnostics.map(|(severity, count)| {
+            let dot_color = match severity {
+                DiagnosticSeverity::ERROR => error_color,
+                _ => warning_color,
+            };
+            h_flex()
+                .flex_none()
+                .items_center()
+                .gap(px(4.))
+                .pl(px(6.))
+                .child(div().size(px(6.)).rounded_full().bg(dot_color))
+                .when(count > 1, |row| {
+                    row.child(
+                        Label::new(count.to_string())
+                            .size(LabelSize::XSmall)
+                            .color(Color::Custom(dot_color)),
+                    )
+                })
+                .into_any_element()
+        });
+
+        let tooltip_title = display.name.clone();
+        let tooltip_detail = display.detail.clone();
+        let tooltip_kind = kind.map(symbol_kind_label);
+        let tooltip_diag = diagnostics.map(|(severity, count)| {
+            let kind_str = if severity == DiagnosticSeverity::ERROR {
+                if count == 1 { "error" } else { "errors" }
+            } else if count == 1 {
+                "warning"
+            } else {
+                "warnings"
+            };
+            format!("{count} {kind_str}")
+        });
+        let tooltip_full_text = outline.text.clone();
+        let tooltip_fn: Box<dyn Fn(&mut Window, &mut App) -> AnyView + 'static> =
+            Box::new(move |_window, cx| {
+                let mut meta_parts = Vec::new();
+                if let Some(kind_label) = tooltip_kind {
+                    meta_parts.push(kind_label.to_string());
+                }
+                if let Some(diag) = &tooltip_diag {
+                    meta_parts.push(diag.clone());
+                }
+                let meta_line = (!meta_parts.is_empty()).then(|| meta_parts.join(" · "));
+                let detail_line = tooltip_detail.clone().or_else(|| {
+                    (tooltip_full_text != tooltip_title).then(|| tooltip_full_text.clone())
+                });
+                let title = tooltip_title.clone();
+                Tooltip::element(move |_window, _cx| {
+                    v_flex()
+                        .gap(px(2.))
+                        .max_w(px(320.))
+                        .child(
+                            h_flex()
+                                .gap(px(8.))
+                                .justify_between()
+                                .child(Label::new(title.clone()).size(LabelSize::Small))
+                                .when_some(meta_line.clone(), |row, meta| {
+                                    row.child(
+                                        Label::new(meta)
+                                            .size(LabelSize::XSmall)
+                                            .color(Color::Muted),
+                                    )
+                                }),
+                        )
+                        .when_some(detail_line.clone(), |col, detail| {
+                            col.child(
+                                div()
+                                    .pt(px(2.))
+                                    .border_t_1()
+                                    .border_color(tooltip_border)
+                                    .child(
+                                        Label::new(detail)
+                                            .size(LabelSize::XSmall)
+                                            .color(Color::Muted),
+                                    ),
+                            )
+                        })
+                        .into_any_element()
+                })(_window, cx)
+            });
+
+        self.entry_element_with_extras(
             PanelEntry::Outline(OutlineEntry::Outline(outline.clone())),
             item_id,
             depth,
             icon,
             is_active,
             label_element,
+            end_slot,
+            Some(tooltip_fn),
             window,
             cx,
         )
@@ -2612,8 +2928,11 @@ impl OutlinePanel {
                 ..
             }) => {
                 let name = self.entry_name(worktree_id, entry, cx);
-                let color =
-                    entry_git_aware_label_color(entry.git_summary, entry.is_ignored, is_active);
+                let color = if settings.git_status {
+                    entry_git_aware_label_color(entry.git_summary, entry.is_ignored, is_active)
+                } else {
+                    entry_label_color(is_active)
+                };
                 let icon = if settings.file_icons {
                     FileIcons::get_icon(Path::new(&name), cx)
                         .map(|icon_path| Icon::from_path(icon_path).color(color).into_any_element())
@@ -2648,11 +2967,15 @@ impl OutlinePanel {
                     directory.worktree_id,
                     directory.entry.path.clone(),
                 ));
-                let color = entry_git_aware_label_color(
-                    directory.entry.git_summary,
-                    directory.entry.is_ignored,
-                    is_active,
-                );
+                let color = if settings.git_status {
+                    entry_git_aware_label_color(
+                        directory.entry.git_summary,
+                        directory.entry.is_ignored,
+                        is_active,
+                    )
+                } else {
+                    entry_label_color(is_active)
+                };
                 let icon = self.folder_expand_collapse_icon(
                     PanelEntry::Fs(rendered_entry.clone()),
                     is_expanded,
@@ -2758,7 +3081,11 @@ impl OutlinePanel {
                 .first()
                 .map(|entry| entry.git_summary)
                 .unwrap_or_default();
-            let color = entry_git_aware_label_color(git_status, is_ignored, is_active);
+            let color = if OutlinePanelSettings::get_global(cx).git_status {
+                entry_git_aware_label_color(git_status, is_ignored, is_active)
+            } else {
+                entry_label_color(is_active)
+            };
             let icon = self.folder_expand_collapse_icon(
                 PanelEntry::FoldedDirs(folded_dir.clone()),
                 is_expanded,
@@ -2857,6 +3184,9 @@ impl OutlinePanel {
                     .unwrap_or_default(),
                 name_ranges: search_data.search_match_indices.clone(),
                 body_range: Some(search_data.context_range.clone()),
+                kind: None,
+                detail: None,
+                deprecated: false,
             },
             match_ranges.iter().cloned(),
             cx,
@@ -3023,11 +3353,132 @@ impl OutlinePanel {
         window: &mut Window,
         cx: &mut Context<OutlinePanel>,
     ) -> Stateful<Div> {
+        self.entry_element_with_extras(
+            rendered_entry,
+            item_id,
+            depth,
+            icon_element,
+            is_active,
+            label_element,
+            None,
+            None,
+            window,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn entry_element_with_extras(
+        &self,
+        rendered_entry: PanelEntry,
+        item_id: ElementId,
+        depth: usize,
+        icon_element: AnyElement,
+        is_active: bool,
+        label_element: gpui::AnyElement,
+        end_slot: Option<AnyElement>,
+        tooltip: Option<Box<dyn Fn(&mut Window, &mut App) -> AnyView + 'static>>,
+        window: &mut Window,
+        cx: &mut Context<OutlinePanel>,
+    ) -> Stateful<Div> {
         let settings = OutlinePanelSettings::get_global(cx);
         let is_deleted = match &rendered_entry {
             PanelEntry::Fs(FsEntry::File(file)) => file.is_deleted,
             _ => false,
         };
+        let is_focused = self.focus_handle.contains_focused(window, cx);
+
+        if cfg!(target_os = "macos") {
+            let colors = cx.theme().colors();
+            let hover_color = colors.ghost_element_hover;
+            let selected_bg = colors.ghost_element_selected;
+            let focused_ring = colors.border_focused.opacity(0.55);
+
+            return div()
+                .id(item_id.clone())
+                .w_full()
+                .px(px(6.))
+                .py(px(0.5))
+                .text_ui_sm(cx)
+                .on_click({
+                    let clicked_entry = rendered_entry.clone();
+                    cx.listener(move |outline_panel, event: &gpui::ClickEvent, window, cx| {
+                        if event.is_right_click() || event.first_focus() {
+                            return;
+                        }
+
+                        let change_focus = event.click_count() > 1;
+                        outline_panel.select_entry(clicked_entry.clone(), true, window, cx);
+                        outline_panel.scroll_editor_to_entry(
+                            &clicked_entry,
+                            true,
+                            change_focus,
+                            window,
+                            cx,
+                        );
+                    })
+                })
+                .cursor_pointer()
+                .child(
+                    div()
+                        .w_full()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(gpui::transparent_black())
+                        .when(is_active, |pill| {
+                            pill.bg(selected_bg).when(is_focused, |pill| {
+                                pill.border_color(focused_ring)
+                            })
+                        })
+                        .when(!is_active, |pill| {
+                            pill.hover(move |style| style.bg(hover_color))
+                        })
+                        .child(
+                            ListItem::new(item_id)
+                                .selectable(false)
+                                .indent_level(depth)
+                                .indent_step_size(px(settings.indent_size))
+                                .end_slot::<AnyElement>(end_slot)
+                                .when_some(tooltip, |item, tooltip_fn| item.tooltip(tooltip_fn))
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .h(px(22.))
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .child(
+                                            h_flex()
+                                                .flex_none()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(icon_element),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .items_center()
+                                                .overflow_hidden()
+                                                .child(label_element)
+                                                .when(is_deleted, |this| this.line_through()),
+                                        ),
+                                )
+                                .on_secondary_mouse_down(cx.listener(
+                                    move |outline_panel, event: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        outline_panel.deploy_context_menu(
+                                            event.position,
+                                            rendered_entry.clone(),
+                                            window,
+                                            cx,
+                                        )
+                                    },
+                                )),
+                        ),
+                );
+        }
+
         div()
             .text_ui(cx)
             .id(item_id.clone())
@@ -3052,9 +3503,12 @@ impl OutlinePanel {
             .cursor_pointer()
             .child(
                 ListItem::new(item_id)
+                    .selectable(false)
                     .indent_level(depth)
                     .indent_step_size(px(settings.indent_size))
                     .toggle_state(is_active)
+                    .end_slot::<AnyElement>(end_slot)
+                    .when_some(tooltip, |item, tooltip_fn| item.tooltip(tooltip_fn))
                     .child(
                         h_flex()
                             .child(h_flex().min_w(px(16.)).justify_center().child(icon_element))
@@ -3091,10 +3545,9 @@ impl OutlinePanel {
                     style.bg(hover_color).border_color(hover_color)
                 }
             })
-            .when(
-                is_active && self.focus_handle.contains_focused(window, cx),
-                |div| div.border_color(cx.theme().colors().panel_focused_border),
-            )
+            .when(is_active && is_focused, |div| {
+                div.border_color(cx.theme().colors().panel_focused_border)
+            })
     }
 
     fn entry_name(&self, worktree_id: &WorktreeId, entry: &FsEntryPath, cx: &App) -> String {
@@ -4229,7 +4682,7 @@ impl OutlinePanel {
         cx.spawn_in(window, async move |outline_panel, cx| {
             let mut generation_state = GenerationState::default();
 
-            let Ok(()) = outline_panel.update(cx, |outline_panel, cx| {
+            let Ok(preserve_symbol_ancestors) = outline_panel.update(cx, |outline_panel, cx| {
                 let auto_fold_dirs = OutlinePanelSettings::get_global(cx).auto_fold_dirs;
                 let hide_symbols = !is_singleton && outline_panel.hide_symbols_active(cx);
                 let mut folded_dirs_entry = None::<(usize, FoldedDirsEntry)>;
@@ -4616,6 +5069,7 @@ impl OutlinePanel {
                         );
                     }
                 }
+                is_singleton && matches!(outline_panel.mode, ItemsDisplayMode::Outline)
             }) else {
                 return (Vec::new(), None);
             };
@@ -4643,6 +5097,27 @@ impl OutlinePanel {
             .map(|string_match| (string_match.candidate_id, string_match))
             .collect::<HashMap<_, _>>();
 
+            let mut retained_ancestors = HashSet::default();
+            if preserve_symbol_ancestors && !matched_ids.is_empty() {
+                for &matched_index in matched_ids.keys() {
+                    if let Some(matched_entry) = generation_state.entries.get(matched_index) {
+                        let mut target_depth = matched_entry.depth;
+                        if target_depth > 0 {
+                            for ancestor_index in (0..matched_index).rev() {
+                                let ancestor_depth = generation_state.entries[ancestor_index].depth;
+                                if ancestor_depth < target_depth {
+                                    retained_ancestors.insert(ancestor_index);
+                                    target_depth = ancestor_depth;
+                                    if target_depth == 0 {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             let mut id = 0;
             generation_state.entries.retain_mut(|cached_entry| {
                 let retain = match matched_ids.remove(&id) {
@@ -4650,7 +5125,7 @@ impl OutlinePanel {
                         cached_entry.string_match = Some(string_match);
                         true
                     }
-                    None => false,
+                    None => retained_ancestors.contains(&id),
                 };
                 id += 1;
                 retain
@@ -5031,7 +5506,7 @@ impl OutlinePanel {
                 }
             }
         }
-        for excerpt in excerpts {
+        for mut excerpt in excerpts {
             let excerpt_depth = parent_depth + 1;
             self.push_entry(
                 state,
@@ -5046,6 +5521,9 @@ impl OutlinePanel {
             } else {
                 excerpt_depth + 1
             };
+            if self.sort_mode != OutlineSortMode::Position {
+                sort_visible_outlines(&mut excerpt.visible, self.sort_mode);
+            }
             for outline in excerpt.visible {
                 self.push_entry(
                     state,
@@ -5246,7 +5724,215 @@ impl OutlinePanel {
                 .unwrap_or_default(),
         };
 
-        (item_text_chars + depth) as u64
+        (item_text_chars + depth * 2) as u64
+    }
+
+    fn parent_outline_kind_for_entry(
+        &self,
+        outline: &Outline,
+        depth: usize,
+        buffer_snapshot: Option<&BufferSnapshot>,
+    ) -> Option<SymbolKind> {
+        if outline.depth == 0 || depth == 0 {
+            return None;
+        }
+        let mut index = self.cached_entries.iter().position(|cached| {
+            matches!(
+                &cached.entry,
+                PanelEntry::Outline(OutlineEntry::Outline(other)) if other == outline
+            )
+        })?;
+        while index > 0 {
+            index -= 1;
+            let cached = &self.cached_entries[index];
+            if cached.depth < depth {
+                if let PanelEntry::Outline(OutlineEntry::Outline(parent)) = &cached.entry {
+                    return effective_symbol_kind(parent, buffer_snapshot, None);
+                }
+                return None;
+            }
+        }
+        None
+    }
+
+    fn copy_symbol_name(
+        &mut self,
+        _: &CopySymbolName,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(PanelEntry::Outline(OutlineEntry::Outline(outline))) = self.selected_entry()
+        else {
+            return;
+        };
+        let display = extract_symbol_display(outline, None);
+        cx.write_to_clipboard(ClipboardItem::new_string(display.name.to_string()));
+    }
+
+    fn toggle_follow_cursor(
+        &mut self,
+        _: &ToggleFollowCursor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = OutlinePanelSettings::get_global(cx).auto_reveal_entries;
+        let next = !current;
+        update_settings_file(self.fs.clone(), cx, move |settings, _| {
+            settings
+                .outline_panel
+                .get_or_insert_default()
+                .auto_reveal_entries = Some(next);
+        });
+        if next && let Some(editor) = self.active_editor() {
+            self.reveal_entry_for_selection(editor, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn set_sort_mode(
+        &mut self,
+        sort_mode: OutlineSortMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sort_mode != sort_mode {
+            self.sort_mode = sort_mode;
+            self.serialize(cx);
+            self.update_cached_entries(None, window, cx);
+            cx.notify();
+        }
+    }
+
+    fn sort_by_position(
+        &mut self,
+        _: &SortByPosition,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_sort_mode(OutlineSortMode::Position, window, cx);
+    }
+
+    fn sort_by_name(&mut self, _: &SortByName, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_sort_mode(OutlineSortMode::Name, window, cx);
+    }
+
+    fn sort_by_kind(&mut self, _: &SortByKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_sort_mode(OutlineSortMode::Kind, window, cx);
+    }
+
+    fn render_cached_entry(
+        &mut self,
+        cached_entry: &CachedEntry,
+        multi_buffer_snapshot: Option<&MultiBufferSnapshot>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        match &cached_entry.entry {
+            PanelEntry::Fs(entry) => Some(self.render_entry(
+                entry,
+                cached_entry.depth,
+                cached_entry.string_match.as_ref(),
+                window,
+                cx,
+            )),
+            PanelEntry::FoldedDirs(folded_dirs_entry) => Some(self.render_folded_dirs(
+                folded_dirs_entry,
+                cached_entry.depth,
+                cached_entry.string_match.as_ref(),
+                window,
+                cx,
+            )),
+            PanelEntry::Outline(OutlineEntry::Excerpt(excerpt)) => {
+                self.render_excerpt(excerpt, cached_entry.depth, window, cx)
+            }
+            PanelEntry::Outline(OutlineEntry::Outline(entry)) => Some(self.render_outline(
+                entry,
+                cached_entry.depth,
+                cached_entry.string_match.as_ref(),
+                window,
+                cx,
+            )),
+            PanelEntry::Search(SearchEntry {
+                match_range,
+                render_data,
+                kind,
+                ..
+            }) => self.render_search_match(
+                multi_buffer_snapshot,
+                match_range,
+                render_data,
+                *kind,
+                cached_entry.depth,
+                cached_entry.string_match.as_ref(),
+                window,
+                cx,
+            ),
+        }
+    }
+
+    fn render_sticky_entries(
+        &mut self,
+        marker: StickyOutlineCandidate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> SmallVec<[AnyElement; 8]> {
+        let Some(target) = self.cached_entries.get(marker.index) else {
+            return SmallVec::new();
+        };
+        let mut target_depth = target.depth;
+        if target_depth == 0 {
+            return SmallVec::new();
+        }
+
+        let mut ancestor_indices = Vec::new();
+        for index in (0..marker.index).rev() {
+            let depth = self.cached_entries[index].depth;
+            if depth < target_depth {
+                ancestor_indices.push(index);
+                target_depth = depth;
+                if target_depth == 0 {
+                    break;
+                }
+            }
+        }
+        if ancestor_indices.is_empty() {
+            return SmallVec::new();
+        }
+        ancestor_indices.reverse();
+
+        let panel_bg = cx.theme().colors().panel_background;
+        let border_color = cx.theme().colors().border_variant;
+        let is_light = cx.theme().appearance() == Appearance::Light;
+        let sticky_shadow = vec![
+            BoxShadow::new(
+                px(0.),
+                px(4.),
+                hsla(0., 0., 0., if is_light { 0.08 } else { 0.28 }),
+            )
+            .blur_radius(px(6.)),
+        ];
+
+        let last_ix = ancestor_indices.len().saturating_sub(1);
+        let mut rendered = SmallVec::with_capacity(ancestor_indices.len());
+        for (ix, entry_index) in ancestor_indices.into_iter().enumerate() {
+            let Some(cached_entry) = self.cached_entries.get(entry_index).cloned() else {
+                continue;
+            };
+            if let Some(element) = self.render_cached_entry(&cached_entry, None, window, cx) {
+                let sticky_row = div()
+                    .w_full()
+                    .bg(panel_bg)
+                    .when(ix == last_ix, |row| {
+                        row.border_b_1()
+                            .border_color(border_color)
+                            .shadow(sticky_shadow.clone())
+                    })
+                    .child(element)
+                    .into_any_element();
+                rendered.push(sticky_row);
+            }
+        }
+        rendered
     }
 
     fn render_main_contents(
@@ -5257,53 +5943,109 @@ impl OutlinePanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let is_macos = cfg!(target_os = "macos");
+        let is_singleton_outline =
+            self.is_singleton_active(cx) && matches!(self.mode, ItemsDisplayMode::Outline);
+
         let contents = if self.cached_entries.is_empty() {
             let header = if query.is_some() {
-                "No matches for query"
+                if is_macos {
+                    "No matching symbols"
+                } else {
+                    "No matches for query"
+                }
+            } else if is_macos && self.active_editor().is_some() {
+                "No symbols in file"
             } else {
                 "No outlines available"
             };
 
-            v_flex()
-                .id("empty-outline-state")
-                .gap_0p5()
-                .flex_1()
-                .justify_center()
-                .size_full()
-                .child(h_flex().justify_center().child(Label::new(header)))
-                .when_some(query, |panel, query| {
-                    panel.child(
-                        h_flex()
-                            .px_0p5()
-                            .justify_center()
-                            .bg(cx.theme().colors().element_selected.opacity(0.2))
-                            .child(Label::new(query)),
+            if is_macos {
+                let colors = cx.theme().colors();
+                v_flex()
+                    .id("empty-outline-state")
+                    .gap(px(6.))
+                    .px_4()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .size_full()
+                    .child(
+                        Icon::new(IconName::ListTree)
+                            .size(IconSize::Medium)
+                            .color(Color::Placeholder),
                     )
-                })
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .justify_center()
-                        .child(Label::new("Toggle Panel With").color(Color::Muted))
-                        .child({
-                            let key_binding = match self.position(window, cx) {
-                                DockPosition::Left => {
-                                    KeyBinding::for_action(&workspace::ToggleLeftDock, cx)
-                                        .into_any_element()
-                                }
-                                DockPosition::Bottom => {
-                                    KeyBinding::for_action(&workspace::ToggleBottomDock, cx)
-                                        .into_any_element()
-                                }
-                                DockPosition::Right => {
-                                    KeyBinding::for_action(&workspace::ToggleRightDock, cx)
-                                        .into_any_element()
-                                }
-                            };
+                    .child(
+                        Label::new(header)
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .when_some(query, |panel, query| {
+                        panel
+                            .child(
+                                div()
+                                    .px(px(8.))
+                                    .py(px(2.))
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(colors.border_variant)
+                                    .bg(colors.element_selected.opacity(0.25))
+                                    .child(Label::new(query).size(LabelSize::XSmall)),
+                            )
+                            .child(
+                                Button::new("clear_empty_outline_filter", "Clear Filter")
+                                    .size(ButtonSize::Compact)
+                                    .style(ButtonStyle::Subtle)
+                                    .on_click(cx.listener(|outline_panel, _, window, cx| {
+                                        outline_panel.filter_editor.update(cx, |editor, cx| {
+                                            editor.set_text("", window, cx);
+                                        });
+                                        cx.notify();
+                                    })),
+                            )
+                    })
+            } else {
+                v_flex()
+                    .id("empty-outline-state")
+                    .gap_0p5()
+                    .flex_1()
+                    .justify_center()
+                    .size_full()
+                    .child(h_flex().justify_center().child(Label::new(header)))
+                    .when_some(query, |panel, query| {
+                        panel.child(
+                            h_flex()
+                                .px_0p5()
+                                .justify_center()
+                                .bg(cx.theme().colors().element_selected.opacity(0.2))
+                                .child(Label::new(query)),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .justify_center()
+                            .child(Label::new("Toggle Panel With").color(Color::Muted))
+                            .child({
+                                let key_binding = match self.position(window, cx) {
+                                    DockPosition::Left => {
+                                        KeyBinding::for_action(&workspace::ToggleLeftDock, cx)
+                                            .into_any_element()
+                                    }
+                                    DockPosition::Bottom => {
+                                        KeyBinding::for_action(&workspace::ToggleBottomDock, cx)
+                                            .into_any_element()
+                                    }
+                                    DockPosition::Right => {
+                                        KeyBinding::for_action(&workspace::ToggleRightDock, cx)
+                                            .into_any_element()
+                                    }
+                                };
 
-                            key_binding
-                        }),
-                )
+                                key_binding
+                            }),
+                    )
+            }
         } else {
             let list_contents = {
                 let items_len = self.cached_entries.len();
@@ -5312,6 +6054,16 @@ impl OutlinePanel {
                         .active_editor()
                         .map(|editor| editor.read(cx).buffer().read(cx).snapshot(cx)),
                     ItemsDisplayMode::Outline => None,
+                };
+                let indent_guide_left_offset = if is_macos {
+                    ui::LIST_ITEM_INDENT_GUIDE_LEFT_OFFSET + px(6.)
+                } else {
+                    ui::LIST_ITEM_INDENT_GUIDE_LEFT_OFFSET
+                };
+                let horizontal_sizing = if is_macos && is_singleton_outline {
+                    ListHorizontalSizingBehavior::FitList
+                } else {
+                    ListHorizontalSizingBehavior::Unconstrained
                 };
                 uniform_list(
                     "entries",
@@ -5323,63 +6075,80 @@ impl OutlinePanel {
                             .map(|entries| entries.to_vec())
                             .unwrap_or_default()
                             .into_iter()
-                            .filter_map(|cached_entry| match cached_entry.entry {
-                                PanelEntry::Fs(entry) => Some(outline_panel.render_entry(
-                                    &entry,
-                                    cached_entry.depth,
-                                    cached_entry.string_match.as_ref(),
-                                    window,
-                                    cx,
-                                )),
-                                PanelEntry::FoldedDirs(folded_dirs_entry) => {
-                                    Some(outline_panel.render_folded_dirs(
-                                        &folded_dirs_entry,
-                                        cached_entry.depth,
-                                        cached_entry.string_match.as_ref(),
-                                        window,
-                                        cx,
-                                    ))
-                                }
-                                PanelEntry::Outline(OutlineEntry::Excerpt(excerpt)) => {
-                                    outline_panel.render_excerpt(
-                                        &excerpt,
-                                        cached_entry.depth,
-                                        window,
-                                        cx,
-                                    )
-                                }
-                                PanelEntry::Outline(OutlineEntry::Outline(entry)) => {
-                                    Some(outline_panel.render_outline(
-                                        &entry,
-                                        cached_entry.depth,
-                                        cached_entry.string_match.as_ref(),
-                                        window,
-                                        cx,
-                                    ))
-                                }
-                                PanelEntry::Search(SearchEntry {
-                                    match_range,
-                                    render_data,
-                                    kind,
-                                    ..
-                                }) => outline_panel.render_search_match(
+                            .filter_map(|cached_entry| {
+                                outline_panel.render_cached_entry(
+                                    &cached_entry,
                                     multi_buffer_snapshot.as_ref(),
-                                    &match_range,
-                                    &render_data,
-                                    kind,
-                                    cached_entry.depth,
-                                    cached_entry.string_match.as_ref(),
                                     window,
                                     cx,
-                                ),
+                                )
                             })
                             .collect()
                     }),
                 )
                 .with_sizing_behavior(ListSizingBehavior::Infer)
-                .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
-                .with_width_from_item(self.max_width_item_index)
+                .with_horizontal_sizing_behavior(horizontal_sizing)
+                .when(
+                    horizontal_sizing == ListHorizontalSizingBehavior::Unconstrained,
+                    |list| list.with_width_from_item(self.max_width_item_index),
+                )
                 .track_scroll(&self.scroll_handle)
+                .when(is_macos, |list| {
+                    let sticky_items = ui::sticky_items(
+                        cx.entity(),
+                        |outline_panel, range, _, _| {
+                            let Some(entries) = outline_panel.cached_entries.get(range.clone())
+                            else {
+                                return SmallVec::new();
+                            };
+                            entries
+                                .iter()
+                                .enumerate()
+                                .map(|(offset, item)| StickyOutlineCandidate {
+                                    index: range.start + offset,
+                                    depth: item.depth,
+                                })
+                                .collect()
+                        },
+                        |outline_panel, marker_entry, window, cx| {
+                            let sticky_entries =
+                                outline_panel.render_sticky_entries(marker_entry, window, cx);
+                            outline_panel.sticky_items_count = sticky_entries.len();
+                            sticky_entries
+                        },
+                    );
+                    list.with_decoration(if show_indent_guides {
+                        sticky_items.with_decoration(
+                            ui::indent_guides(px(indent_size), IndentGuideColors::panel(cx))
+                                .with_render_fn(cx.entity(), move |_, params, _, _| {
+                                    let indent_size = params.indent_size;
+                                    let item_height = params.item_height;
+                                    params
+                                        .indent_guides
+                                        .into_iter()
+                                        .map(|layout| {
+                                            let bounds = Bounds::new(
+                                                point(
+                                                    layout.offset.x * indent_size
+                                                        + indent_guide_left_offset,
+                                                    layout.offset.y * item_height,
+                                                ),
+                                                size(px(1.), layout.length * item_height),
+                                            );
+                                            ui::RenderedIndentGuide {
+                                                bounds,
+                                                layout,
+                                                is_active: false,
+                                                hitbox: None,
+                                            }
+                                        })
+                                        .collect()
+                                }),
+                        )
+                    } else {
+                        sticky_items
+                    })
+                })
                 .when(show_indent_guides, |list| {
                     list.with_decoration(
                         ui::indent_guides(px(indent_size), IndentGuideColors::panel(cx))
@@ -5392,8 +6161,6 @@ impl OutlinePanel {
                                 }
                             })
                             .with_render_fn(cx.entity(), move |outline_panel, params, _, _| {
-                                const LEFT_OFFSET: Pixels = ui::LIST_ITEM_INDENT_GUIDE_LEFT_OFFSET;
-
                                 let indent_size = params.indent_size;
                                 let item_height = params.item_height;
                                 let active_indent_guide_ix = find_active_indent_guide_ix(
@@ -5408,7 +6175,8 @@ impl OutlinePanel {
                                     .map(|(ix, layout)| {
                                         let bounds = Bounds::new(
                                             point(
-                                                layout.offset.x * indent_size + LEFT_OFFSET,
+                                                layout.offset.x * indent_size
+                                                    + indent_guide_left_offset,
                                                 layout.offset.y * item_height,
                                             ),
                                             size(px(1.), layout.length * item_height),
@@ -5429,6 +6197,7 @@ impl OutlinePanel {
             v_flex()
                 .flex_shrink_1()
                 .size_full()
+                .when(is_macos, |this| this.pt(px(3.)))
                 .child(list_contents.size_full().flex_shrink_1())
                 .custom_scrollbars(
                     Scrollbars::for_settings::<OutlinePanelSettingsScrollbarProxy>()
@@ -5455,7 +6224,12 @@ impl OutlinePanel {
         v_flex().w_full().flex_1().overflow_hidden().child(contents)
     }
 
-    fn render_filter_footer(&mut self, pinned: bool, cx: &mut Context<Self>) -> Div {
+    fn render_filter_footer(
+        &mut self,
+        pinned: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let (pin_button_id, icon, icon_tooltip) = if pinned {
             ("unpin_button", IconName::Unpin, "Unpin Outline")
         } else {
@@ -5470,6 +6244,262 @@ impl OutlinePanel {
         } else {
             (IconName::FileCode, "Hide Symbols")
         };
+
+        if cfg!(target_os = "macos") {
+            let desired_placeholder = if show_symbols_toggle {
+                "Filter files & symbols…"
+            } else {
+                "Filter symbols…"
+            };
+            self.filter_editor.update(cx, |editor, cx| {
+                if editor.placeholder_text(cx).as_deref() != Some(desired_placeholder) {
+                    editor.set_placeholder_text(desired_placeholder, window, cx);
+                }
+            });
+
+            let colors = cx.theme().colors();
+            let filter_focused = self.filter_editor.focus_handle(cx).is_focused(window);
+            let follow_cursor = OutlinePanelSettings::get_global(cx).auto_reveal_entries;
+            let sort_mode = self.sort_mode;
+            let focus_handle = self.focus_handle.clone();
+            let outline_count = self
+                .cached_entries
+                .iter()
+                .filter(|entry| matches!(entry.entry, PanelEntry::Outline(OutlineEntry::Outline(_))))
+                .count();
+
+            let sort_menu = PopoverMenu::new("outline-sort-menu")
+                .anchor(PopoverAnchor::TopRight)
+                .menu(move |window, cx| {
+                    let focus_handle = focus_handle.clone();
+                    Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                        menu.context(focus_handle)
+                            .toggleable_entry(
+                                "Sort by Position",
+                                sort_mode == OutlineSortMode::Position,
+                                ui::IconPosition::Start,
+                                Some(Box::new(SortByPosition)),
+                                |window, cx| {
+                                    window.dispatch_action(Box::new(SortByPosition), cx);
+                                },
+                            )
+                            .toggleable_entry(
+                                "Sort by Name",
+                                sort_mode == OutlineSortMode::Name,
+                                ui::IconPosition::Start,
+                                Some(Box::new(SortByName)),
+                                |window, cx| {
+                                    window.dispatch_action(Box::new(SortByName), cx);
+                                },
+                            )
+                            .toggleable_entry(
+                                "Sort by Category",
+                                sort_mode == OutlineSortMode::Kind,
+                                ui::IconPosition::Start,
+                                Some(Box::new(SortByKind)),
+                                |window, cx| {
+                                    window.dispatch_action(Box::new(SortByKind), cx);
+                                },
+                            )
+                    }))
+                })
+                .trigger_with_tooltip(
+                    IconButton::new("outline_sort_button", IconName::Filter)
+                        .shape(IconButtonShape::Square)
+                        .icon_size(IconSize::Small)
+                        .icon_color(if sort_mode == OutlineSortMode::Position {
+                            Color::Muted
+                        } else {
+                            Color::Accent
+                        }),
+                    Tooltip::text(format!("Sort Outline ({})", sort_mode.label())),
+                );
+
+            return v_flex()
+                .w_full()
+                .border_b_1()
+                .border_color(colors.border_variant.opacity(0.75))
+                .child(
+                    h_flex()
+                        .h(px(28.))
+                        .px(px(10.))
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            h_flex()
+                                .gap(px(6.))
+                                .items_center()
+                                .child(
+                                    Label::new("OUTLINE")
+                                        .size(LabelSize::Custom(rems_from_px(10.5_f32)))
+                                        .weight(FontWeight::SEMIBOLD)
+                                        .color(Color::Muted),
+                                )
+                                .when(outline_count > 0, |row| {
+                                    row.child(
+                                        div()
+                                            .px(px(5.))
+                                            .py(px(0.5))
+                                            .rounded_full()
+                                            .bg(colors.element_background.opacity(0.7))
+                                            .child(
+                                                Label::new(outline_count.to_string())
+                                                    .size(LabelSize::Custom(rems_from_px(10.0_f32)))
+                                                    .color(Color::Muted),
+                                            ),
+                                    )
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(px(2.))
+                                .items_center()
+                                .child(
+                                    IconButton::new("follow_cursor_button", IconName::Crosshair)
+                                        .shape(IconButtonShape::Square)
+                                        .icon_size(IconSize::Small)
+                                        .toggle_state(follow_cursor)
+                                        .selected_style(ButtonStyle::Tinted(TintColor::Accent))
+                                        .tooltip(Tooltip::text(if follow_cursor {
+                                            "Follow Cursor: On"
+                                        } else {
+                                            "Follow Cursor: Off"
+                                        }))
+                                        .on_click(cx.listener(|outline_panel, _, window, cx| {
+                                            outline_panel.toggle_follow_cursor(
+                                                &ToggleFollowCursor,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(sort_menu)
+                                .child(
+                                    IconButton::new("collapse_all_outline", IconName::ListCollapse)
+                                        .shape(IconButtonShape::Square)
+                                        .icon_size(IconSize::Small)
+                                        .icon_color(Color::Muted)
+                                        .tooltip(Tooltip::for_action_title_in(
+                                            "Collapse All",
+                                            &CollapseAllEntries,
+                                            &self.focus_handle,
+                                        ))
+                                        .on_click(cx.listener(|outline_panel, _, window, cx| {
+                                            outline_panel.collapse_all_entries(
+                                                &CollapseAllEntries,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    IconButton::new("expand_all_outline", IconName::ExpandVertical)
+                                        .shape(IconButtonShape::Square)
+                                        .icon_size(IconSize::Small)
+                                        .icon_color(Color::Muted)
+                                        .tooltip(Tooltip::for_action_title_in(
+                                            "Expand All",
+                                            &ExpandAllEntries,
+                                            &self.focus_handle,
+                                        ))
+                                        .on_click(cx.listener(|outline_panel, _, window, cx| {
+                                            outline_panel.expand_all_entries(
+                                                &ExpandAllEntries,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .when(show_symbols_toggle, |this| {
+                                    this.child(
+                                        IconButton::new("toggle_symbols", hide_symbols_icon)
+                                            .shape(IconButtonShape::Square)
+                                            .icon_size(IconSize::Small)
+                                            .toggle_state(!hide_symbols)
+                                            .tooltip(Tooltip::for_action_title_in(
+                                                hide_symbols_tooltip,
+                                                &ToggleSymbols,
+                                                &self.focus_handle,
+                                            ))
+                                            .on_click(cx.listener(|outline_panel, _, window, cx| {
+                                                outline_panel.toggle_symbols(
+                                                    &ToggleSymbols,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    IconButton::new(pin_button_id, icon)
+                                        .shape(IconButtonShape::Square)
+                                        .icon_size(IconSize::Small)
+                                        .toggle_state(pinned)
+                                        .selected_style(ButtonStyle::Tinted(TintColor::Accent))
+                                        .tooltip(Tooltip::for_action_title_in(
+                                            icon_tooltip,
+                                            &ToggleActiveEditorPin,
+                                            &self.focus_handle,
+                                        ))
+                                        .on_click(cx.listener(|outline_panel, _, window, cx| {
+                                            outline_panel.toggle_active_editor_pin(
+                                                &ToggleActiveEditorPin,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        ),
+                )
+                .child(
+                    div().px(px(8.)).pb(px(6.)).pt(px(1.)).child(
+                        h_flex()
+                            .h(px(24.))
+                            .w_full()
+                            .px(px(6.))
+                            .gap(px(5.))
+                            .items_center()
+                            .rounded_md()
+                            .bg(colors.editor_background.opacity(0.65))
+                            .border_1()
+                            .border_color(if filter_focused {
+                                colors.border_focused
+                            } else {
+                                colors.border_variant
+                            })
+                            .child(
+                                Icon::new(IconName::MagnifyingGlass)
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Muted),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .text_ui_sm(cx)
+                                    .child(self.filter_editor.clone()),
+                            )
+                            .when(has_query, |this| {
+                                this.child(
+                                    IconButton::new("clear_filter", IconName::Close)
+                                        .shape(IconButtonShape::Square)
+                                        .icon_size(IconSize::XSmall)
+                                        .icon_color(Color::Muted)
+                                        .tooltip(Tooltip::text("Clear Filter"))
+                                        .on_click(cx.listener(|outline_panel, _, window, cx| {
+                                            outline_panel.filter_editor.update(
+                                                cx,
+                                                |editor, cx| {
+                                                    editor.set_text("", window, cx);
+                                                },
+                                            );
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    ),
+                );
+        }
 
         h_flex()
             .p_2()
@@ -5737,6 +6767,11 @@ impl Render for OutlinePanel {
             .on_action(cx.listener(Self::collapse_selected_entry))
             .on_action(cx.listener(Self::expand_all_entries))
             .on_action(cx.listener(Self::collapse_all_entries))
+            .on_action(cx.listener(Self::copy_symbol_name))
+            .on_action(cx.listener(Self::toggle_follow_cursor))
+            .on_action(cx.listener(Self::sort_by_position))
+            .on_action(cx.listener(Self::sort_by_name))
+            .on_action(cx.listener(Self::sort_by_kind))
             .on_action(cx.listener(Self::copy_path))
             .on_action(cx.listener(Self::copy_relative_path))
             .on_action(cx.listener(Self::toggle_active_editor_pin))
@@ -5767,7 +6802,7 @@ impl Render for OutlinePanel {
                 }),
             )
             .track_focus(&self.focus_handle)
-            .child(self.render_filter_footer(pinned, cx))
+            .child(self.render_filter_footer(pinned, window, cx))
             .when_some(search_query_text, |outline_panel, query_text| {
                 outline_panel.child(
                     h_flex()
@@ -5979,6 +7014,942 @@ impl GenerationState {
         self.match_candidates.clear();
         self.max_width_estimate_and_index = None;
     }
+}
+
+struct SymbolDisplay {
+    name: SharedString,
+    name_offset_in_text: usize,
+    detail: Option<SharedString>,
+}
+
+fn effective_symbol_kind(
+    outline: &Outline,
+    buffer_snapshot: Option<&BufferSnapshot>,
+    parent_kind: Option<SymbolKind>,
+) -> Option<SymbolKind> {
+    if let Some(kind) = outline.kind {
+        if kind == SymbolKind::Class
+            && matches!(outline.detail.as_deref(), Some("struct" | "union"))
+        {
+            return Some(SymbolKind::Struct);
+        }
+        return Some(kind);
+    }
+
+    let trimmed = outline.text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed {
+        "struct" | "union" => return Some(SymbolKind::Struct),
+        "class" => return Some(SymbolKind::Class),
+        "enum" => return Some(SymbolKind::Enum),
+        _ => {}
+    }
+    if trimmed.starts_with('#') {
+        if trimmed.starts_with("#define") {
+            return Some(SymbolKind::Constant);
+        }
+        return Some(SymbolKind::String);
+    }
+
+    let stripped_full = strip_leading_visibility_and_modifiers(trimmed);
+    if stripped_full.starts_with("impl ") || stripped_full.starts_with("impl<") {
+        return Some(SymbolKind::Object);
+    }
+
+    if is_c_function_pointer_declarator(outline, buffer_snapshot) {
+        return Some(if outline.depth > 0 {
+            SymbolKind::Field
+        } else {
+            SymbolKind::Variable
+        });
+    }
+
+    if let Some(raw_prefix) = outline_prefix_before_name(outline) {
+        let stripped_prefix = strip_leading_visibility_and_modifiers(raw_prefix);
+        match stripped_prefix {
+            "fn" | "def" | "function" | "func" => {
+                return Some(if outline.depth > 0 {
+                    SymbolKind::Method
+                } else {
+                    SymbolKind::Function
+                });
+            }
+            "struct" | "union" => return Some(SymbolKind::Struct),
+            "enum" | "enum class" | "enum struct" => return Some(SymbolKind::Enum),
+            "trait" | "interface" | "protocol" | "concept" => {
+                return Some(SymbolKind::Interface);
+            }
+            "class" => return Some(SymbolKind::Class),
+            "mod" | "module" | "namespace" | "package" => return Some(SymbolKind::Module),
+            "const" | "static" => return Some(SymbolKind::Constant),
+            "type" | "using" => return Some(SymbolKind::TypeParameter),
+            prefix if prefix == "typedef" || prefix.starts_with("typedef ") => {
+                return Some(
+                    infer_typedef_kind_from_buffer(outline, buffer_snapshot)
+                        .unwrap_or(SymbolKind::TypeParameter),
+                );
+            }
+            "macro_rules!" | "macro" => return Some(SymbolKind::Operator),
+            "let" | "var" => return Some(SymbolKind::Variable),
+            _ => {}
+        }
+
+        if trimmed.contains('(') {
+            return Some(if outline.depth > 0 {
+                SymbolKind::Method
+            } else {
+                SymbolKind::Function
+            });
+        }
+        if outline.depth > 0 {
+            if parent_kind == Some(SymbolKind::Enum) {
+                return Some(SymbolKind::EnumMember);
+            }
+            return Some(SymbolKind::Field);
+        }
+        if !raw_prefix.is_empty() {
+            return Some(SymbolKind::Variable);
+        }
+        return None;
+    }
+
+    if stripped_full.starts_with("fn ")
+        || stripped_full.starts_with("def ")
+        || stripped_full.starts_with("function ")
+        || stripped_full.starts_with("func ")
+    {
+        return Some(if outline.depth > 0 {
+            SymbolKind::Method
+        } else {
+            SymbolKind::Function
+        });
+    }
+    if stripped_full.starts_with("struct ") || stripped_full.starts_with("union ") {
+        return Some(SymbolKind::Struct);
+    }
+    if stripped_full.starts_with("enum ") {
+        return Some(SymbolKind::Enum);
+    }
+    if stripped_full.starts_with("trait ")
+        || stripped_full.starts_with("interface ")
+        || stripped_full.starts_with("protocol ")
+    {
+        return Some(SymbolKind::Interface);
+    }
+    if stripped_full.starts_with("class ") {
+        return Some(SymbolKind::Class);
+    }
+    if stripped_full.starts_with("mod ")
+        || stripped_full.starts_with("module ")
+        || stripped_full.starts_with("namespace ")
+        || stripped_full.starts_with("package ")
+    {
+        return Some(SymbolKind::Module);
+    }
+    if stripped_full.starts_with("const ") || stripped_full.starts_with("static ") {
+        return Some(SymbolKind::Constant);
+    }
+    if stripped_full.starts_with("type ")
+        || stripped_full.starts_with("typedef ")
+        || stripped_full.starts_with("using ")
+    {
+        return Some(SymbolKind::TypeParameter);
+    }
+    if stripped_full.starts_with("macro_rules!") || stripped_full.starts_with("macro ") {
+        return Some(SymbolKind::Operator);
+    }
+    if stripped_full.starts_with("let ") || stripped_full.starts_with("var ") {
+        return Some(SymbolKind::Variable);
+    }
+    if outline.depth > 0 {
+        if trimmed.contains('(') {
+            return Some(SymbolKind::Method);
+        }
+        if parent_kind == Some(SymbolKind::Enum) {
+            return Some(SymbolKind::EnumMember);
+        }
+        return Some(SymbolKind::Field);
+    }
+    if trimmed.contains('(') {
+        return Some(SymbolKind::Function);
+    }
+    None
+}
+
+fn outline_prefix_before_name(outline: &Outline) -> Option<&str> {
+    let first = outline.name_ranges.first()?;
+    let text = outline.text.as_ref();
+    if first.start <= text.len() && text.is_char_boundary(first.start) {
+        Some(text[..first.start].trim())
+    } else {
+        None
+    }
+}
+
+fn infer_typedef_kind_from_buffer(
+    outline: &Outline,
+    buffer_snapshot: Option<&BufferSnapshot>,
+) -> Option<SymbolKind> {
+    let snapshot = buffer_snapshot?;
+    let start = outline.range.start.to_point(snapshot);
+    let end = outline.range.end.to_point(snapshot);
+    let line_len = snapshot.line_len(start.row);
+    let line: String = snapshot
+        .text_for_range(start..language::Point::new(start.row, line_len))
+        .collect();
+    let has_body = start.row != end.row || line.contains('{');
+    if !has_body {
+        return None;
+    }
+    let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.starts_with("typedef struct") || collapsed.starts_with("typedef union") {
+        Some(SymbolKind::Struct)
+    } else if collapsed.starts_with("typedef enum") {
+        Some(SymbolKind::Enum)
+    } else {
+        None
+    }
+}
+
+fn is_c_function_pointer_declarator(
+    outline: &Outline,
+    buffer_snapshot: Option<&BufferSnapshot>,
+) -> bool {
+    let Some(snapshot) = buffer_snapshot else {
+        return false;
+    };
+    let start_point = outline.selection_range.start.to_point(snapshot);
+    if start_point.column == 0 {
+        return false;
+    }
+    let line_head: String = snapshot
+        .text_for_range(language::Point::new(start_point.row, 0)..start_point)
+        .collect();
+    find_c_fn_ptr_open_paren(&line_head).is_some()
+}
+
+fn find_c_fn_ptr_open_paren(line_head: &str) -> Option<usize> {
+    let mut trimmed = line_head.trim_end();
+    let mut saw_star = false;
+    loop {
+        if let Some(rest) = trimmed.strip_suffix('*') {
+            saw_star = true;
+            trimmed = rest.trim_end();
+            continue;
+        }
+        let mut stripped_qualifier = false;
+        for qualifier in ["const", "volatile", "restrict"] {
+            if let Some(rest) = trimmed.strip_suffix(qualifier) {
+                if rest.is_empty()
+                    || !rest
+                        .chars()
+                        .last()
+                        .is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
+                {
+                    trimmed = rest.trim_end();
+                    stripped_qualifier = true;
+                    break;
+                }
+            }
+        }
+        if !stripped_qualifier {
+            break;
+        }
+    }
+    if !saw_star {
+        return None;
+    }
+    let open_paren = trimmed.strip_suffix('(')?;
+    Some(open_paren.len())
+}
+
+fn strip_leading_visibility_and_modifiers(mut text: &str) -> &str {
+    loop {
+        let trimmed = text.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("pub(") {
+            if let Some(close) = rest.find(')') {
+                text = &rest[close + 1..];
+                continue;
+            }
+        }
+        let mut matched = false;
+        for modifier in [
+            "pub",
+            "public",
+            "private",
+            "protected",
+            "internal",
+            "export",
+            "default",
+            "async",
+            "unsafe",
+            "extern",
+            "inline",
+            "virtual",
+            "abstract",
+            "override",
+            "readonly",
+            "final",
+            "constexpr",
+            "consteval",
+            "mutable",
+            "register",
+            "thread_local",
+        ] {
+            if let Some(rest) = trimmed.strip_prefix(modifier) {
+                if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                    text = rest;
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if !matched {
+            return trimmed;
+        }
+    }
+}
+
+fn is_container_symbol_kind(kind: Option<SymbolKind>) -> bool {
+    matches!(
+        kind,
+        Some(
+            SymbolKind::Module
+                | SymbolKind::Namespace
+                | SymbolKind::Package
+                | SymbolKind::Class
+                | SymbolKind::Struct
+                | SymbolKind::Enum
+                | SymbolKind::Interface
+                | SymbolKind::Object
+        )
+    )
+}
+
+fn symbol_kind_label(kind: SymbolKind) -> &'static str {
+    match kind {
+        SymbolKind::File => "File",
+        SymbolKind::Module => "Module",
+        SymbolKind::Namespace => "Namespace",
+        SymbolKind::Package => "Package",
+        SymbolKind::Class => "Class",
+        SymbolKind::Method => "Method",
+        SymbolKind::Property => "Property",
+        SymbolKind::Field => "Field",
+        SymbolKind::Constructor => "Constructor",
+        SymbolKind::Enum => "Enum",
+        SymbolKind::Interface => "Interface",
+        SymbolKind::Function => "Function",
+        SymbolKind::Variable => "Variable",
+        SymbolKind::Constant => "Constant",
+        SymbolKind::String => "Section",
+        SymbolKind::Number => "Number",
+        SymbolKind::Boolean => "Boolean",
+        SymbolKind::Array => "Array",
+        SymbolKind::Object => "Impl",
+        SymbolKind::Key => "Key",
+        SymbolKind::Null => "Null",
+        SymbolKind::EnumMember => "Enum Member",
+        SymbolKind::Struct => "Struct",
+        SymbolKind::Event => "Event",
+        SymbolKind::Operator => "Operator",
+        SymbolKind::TypeParameter => "Type",
+    }
+}
+
+fn symbol_kind_sort_rank(kind: Option<SymbolKind>) -> u8 {
+    match kind {
+        Some(SymbolKind::File | SymbolKind::Module | SymbolKind::Namespace | SymbolKind::Package) => {
+            0
+        }
+        Some(SymbolKind::Class | SymbolKind::Struct | SymbolKind::Object) => 1,
+        Some(SymbolKind::Interface | SymbolKind::TypeParameter) => 2,
+        Some(SymbolKind::Enum) => 3,
+        Some(SymbolKind::EnumMember) => 4,
+        Some(SymbolKind::Constructor) => 5,
+        Some(SymbolKind::Method | SymbolKind::Function) => 6,
+        Some(SymbolKind::Property | SymbolKind::Field) => 7,
+        Some(SymbolKind::Constant) => 8,
+        Some(SymbolKind::Variable) => 9,
+        Some(SymbolKind::Event | SymbolKind::Operator) => 10,
+        _ => 11,
+    }
+}
+
+fn symbol_icon_and_color(kind: Option<SymbolKind>, cx: &App) -> (IconName, Hsla) {
+    let syntax = cx.theme().syntax();
+    let colors = cx.theme().colors();
+    let is_light = cx.theme().appearance() == Appearance::Light;
+    let syntax_color = |names: &[&str], fallback: Hsla| -> Hsla {
+        names
+            .iter()
+            .find_map(|name| syntax.style_for_name(name).and_then(|style| style.color))
+            .unwrap_or(fallback)
+    };
+
+    // Fallbacks match Cursor Dark/Light semantic symbol icon palette when a theme lacks a syntax token.
+    let purple_fallback = if is_light {
+        hsla(274. / 360., 0.52, 0.37, 1.0)
+    } else {
+        hsla(274. / 360., 0.53, 0.67, 1.0)
+    };
+    let amber_fallback = if is_light {
+        hsla(35. / 360., 1.0, 0.42, 1.0)
+    } else {
+        hsla(35. / 360., 0.85, 0.55, 1.0)
+    };
+    let blue_fallback = if is_light {
+        hsla(204. / 360., 1.0, 0.40, 1.0)
+    } else {
+        hsla(208. / 360., 1.0, 0.73, 1.0)
+    };
+
+    match kind {
+        Some(SymbolKind::Method) => (
+            IconName::SymbolMethod,
+            syntax_color(&["function.method", "function"], purple_fallback),
+        ),
+        Some(SymbolKind::Function | SymbolKind::Constructor) => (
+            IconName::SymbolFunction,
+            syntax_color(&["function", "function.method"], purple_fallback),
+        ),
+        Some(SymbolKind::Class) => (
+            IconName::SymbolClass,
+            syntax_color(&["type", "constructor"], amber_fallback),
+        ),
+        Some(SymbolKind::Object) => (
+            IconName::SymbolModule,
+            syntax_color(&["type", "namespace"], amber_fallback),
+        ),
+        Some(SymbolKind::Struct) => (
+            IconName::SymbolStruct,
+            syntax_color(&["type"], amber_fallback),
+        ),
+        Some(SymbolKind::Interface) => (
+            IconName::SymbolInterface,
+            syntax_color(&["type.interface", "type"], blue_fallback),
+        ),
+        Some(SymbolKind::Enum) => (
+            IconName::SymbolEnum,
+            syntax_color(&["enum", "type"], amber_fallback),
+        ),
+        Some(SymbolKind::EnumMember) => (
+            IconName::SymbolEnumMember,
+            syntax_color(&["variant", "constant", "property"], blue_fallback),
+        ),
+        Some(SymbolKind::Field) => (
+            IconName::SymbolField,
+            syntax_color(&["property", "variable.member", "variable"], blue_fallback),
+        ),
+        Some(SymbolKind::Property) => (
+            IconName::SymbolProperty,
+            syntax_color(&["property", "variable"], blue_fallback),
+        ),
+        Some(SymbolKind::Variable | SymbolKind::Array) => (
+            IconName::SymbolVariable,
+            syntax_color(&["variable", "property"], blue_fallback),
+        ),
+        Some(SymbolKind::Constant | SymbolKind::Number | SymbolKind::Boolean) => (
+            IconName::SymbolConstant,
+            syntax_color(&["constant", "number"], colors.text_muted),
+        ),
+        Some(SymbolKind::Module | SymbolKind::Namespace | SymbolKind::Package | SymbolKind::File) => (
+            IconName::SymbolModule,
+            syntax_color(&["namespace", "module"], colors.text_muted),
+        ),
+        Some(SymbolKind::Operator | SymbolKind::Event) => (
+            IconName::SymbolOperator,
+            syntax_color(&["operator", "function.macro", "keyword"], purple_fallback),
+        ),
+        Some(SymbolKind::TypeParameter) => (
+            IconName::SymbolClass,
+            syntax_color(&["type"], amber_fallback),
+        ),
+        Some(SymbolKind::String | SymbolKind::Key | SymbolKind::Null) => (
+            IconName::SymbolKeyword,
+            syntax_color(&["title", "string", "keyword"], colors.text_muted),
+        ),
+        None => (IconName::Code, colors.text_muted),
+    }
+}
+
+fn extract_symbol_display(
+    outline: &Outline,
+    buffer_snapshot: Option<&BufferSnapshot>,
+) -> SymbolDisplay {
+    let text = outline.text.as_ref();
+    if outline.kind.is_none() {
+        match text.trim() {
+            "struct" => {
+                return SymbolDisplay {
+                    name: SharedString::from("(anonymous struct)"),
+                    name_offset_in_text: 0,
+                    detail: Some(SharedString::from("struct")),
+                };
+            }
+            "union" => {
+                return SymbolDisplay {
+                    name: SharedString::from("(anonymous union)"),
+                    name_offset_in_text: 0,
+                    detail: Some(SharedString::from("union")),
+                };
+            }
+            "enum" => {
+                return SymbolDisplay {
+                    name: SharedString::from("(anonymous enum)"),
+                    name_offset_in_text: 0,
+                    detail: Some(SharedString::from("enum")),
+                };
+            }
+            "class" => {
+                return SymbolDisplay {
+                    name: SharedString::from("(anonymous class)"),
+                    name_offset_in_text: 0,
+                    detail: Some(SharedString::from("class")),
+                };
+            }
+            _ => {}
+        }
+    }
+
+    let keep_full_text = text.trim_start().starts_with("impl ")
+        || text.trim_start().starts_with("impl<")
+        || text.trim_start().starts_with('#')
+        || outline.name_ranges.is_empty();
+
+    let (name, name_offset_in_text) = if keep_full_text {
+        (outline.text.clone(), 0)
+    } else {
+        let start = outline
+            .name_ranges
+            .first()
+            .map(|range| range.start)
+            .unwrap_or(0);
+        let end = outline
+            .name_ranges
+            .last()
+            .map(|range| range.end)
+            .unwrap_or(text.len());
+        if start < end
+            && end <= text.len()
+            && text.is_char_boundary(start)
+            && text.is_char_boundary(end)
+        {
+            (SharedString::from(text[start..end].to_string()), start)
+        } else {
+            (outline.text.clone(), 0)
+        }
+    };
+
+    let detail = outline
+        .detail
+        .clone()
+        .filter(|detail| !detail.trim().is_empty())
+        .or_else(|| infer_detail_from_buffer(outline, name_offset_in_text, buffer_snapshot));
+
+    SymbolDisplay {
+        name,
+        name_offset_in_text,
+        detail,
+    }
+}
+
+fn extract_prefix_type(outline: &Outline, name_offset_in_text: usize) -> Option<String> {
+    if name_offset_in_text == 0 {
+        return None;
+    }
+    let text = outline.text.as_ref();
+    if name_offset_in_text > text.len() || !text.is_char_boundary(name_offset_in_text) {
+        return None;
+    }
+    clean_c_prefix_type(text[..name_offset_in_text].trim())
+}
+
+fn clean_c_prefix_type(raw: &str) -> Option<String> {
+    let mut prefix = strip_leading_visibility_and_modifiers(raw);
+    while let Some(rest) = prefix.strip_prefix("static ") {
+        prefix = strip_leading_visibility_and_modifiers(rest);
+    }
+    let prefix = prefix.trim();
+    if prefix.is_empty() {
+        return None;
+    }
+    if prefix.starts_with("typedef ")
+        || matches!(
+        prefix,
+        "fn" | "def"
+            | "function"
+            | "func"
+            | "struct"
+            | "union"
+            | "enum"
+            | "enum class"
+            | "enum struct"
+            | "class"
+            | "trait"
+            | "interface"
+            | "protocol"
+            | "concept"
+            | "impl"
+            | "mod"
+            | "module"
+            | "namespace"
+            | "package"
+            | "type"
+            | "typedef"
+            | "using"
+            | "macro_rules!"
+            | "macro"
+            | "let"
+            | "var"
+            | "const"
+            | "static"
+            | "#define"
+    ) {
+        return None;
+    }
+
+    let cleaned = if let Some(before_brace) = prefix.strip_suffix('{') {
+        let before_brace = before_brace.trim();
+        if matches!(before_brace, "struct" | "union" | "enum") {
+            format!("{before_brace} {{ ... }}")
+        } else {
+            before_brace.to_string()
+        }
+    } else {
+        prefix.to_string()
+    };
+
+    let mut collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    while collapsed.contains("* *") {
+        collapsed = collapsed.replace("* *", "**");
+    }
+    if collapsed.is_empty() {
+        None
+    } else {
+        Some(collapsed)
+    }
+}
+
+fn scan_until_top_level_delimiter(text: &str) -> &str {
+    let mut angle_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let bytes = text.as_bytes();
+    let mut ix = 0;
+
+    while ix < bytes.len() {
+        let at_top =
+            angle_depth == 0 && paren_depth == 0 && bracket_depth == 0 && brace_depth == 0;
+        if at_top && ix + 1 < bytes.len() {
+            if bytes[ix] == b'/' && (bytes[ix + 1] == b'/' || bytes[ix + 1] == b'*') {
+                return text[..ix].trim();
+            }
+        }
+        match bytes[ix] {
+            b'<' => angle_depth += 1,
+            b'>' => {
+                // Ignore `->` arrow when scanning Rust/C++ return types inside annotations.
+                if ix > 0 && bytes[ix - 1] == b'-' {
+                    ix += 1;
+                    continue;
+                }
+                angle_depth = angle_depth.saturating_sub(1);
+            }
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'{' => {
+                if at_top {
+                    return text[..ix].trim();
+                }
+                brace_depth += 1;
+            }
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            b'=' | b';' | b',' if at_top => {
+                return text[..ix].trim();
+            }
+            _ => {}
+        }
+        ix += 1;
+    }
+
+    text.trim()
+}
+
+fn extract_contiguous_array_suffix(text: &str) -> Option<String> {
+    let mut rest = text.trim_start();
+    let mut suffix = String::new();
+    while rest.starts_with('[') {
+        let mut depth = 0usize;
+        let mut close_ix = None;
+        for (ix, ch) in rest.char_indices() {
+            match ch {
+                '[' => depth += 1,
+                ']' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        close_ix = Some(ix + ch.len_utf8());
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let end = close_ix?;
+        suffix.push_str(rest[..end].trim());
+        rest = rest[end..].trim_start();
+    }
+    (!suffix.is_empty()).then_some(suffix)
+}
+
+fn infer_c_fn_ptr_detail(
+    outline: &Outline,
+    snapshot: &BufferSnapshot,
+) -> Option<String> {
+    let start_point = outline.selection_range.start.to_point(snapshot);
+    let end_point = outline.selection_range.end.to_point(snapshot);
+    if start_point.row != end_point.row {
+        return None;
+    }
+    let line_len = snapshot.line_len(start_point.row);
+    let line_head: String = snapshot
+        .text_for_range(language::Point::new(start_point.row, 0)..start_point)
+        .collect();
+    let open_paren = find_c_fn_ptr_open_paren(&line_head)?;
+    let line_tail: String = snapshot
+        .text_for_range(end_point..language::Point::new(end_point.row, line_len))
+        .collect();
+    let close_paren = line_tail.find(')')?;
+    let array_inside = line_tail[..close_paren].trim();
+    let after_close = scan_until_top_level_delimiter(line_tail[close_paren + 1..].trim());
+    if !after_close.starts_with('(') {
+        return None;
+    }
+
+    let ret_type = clean_c_prefix_type(line_head[..open_paren].trim()).unwrap_or_default();
+    let ptr_part = line_head[open_paren + 1..].trim();
+    let inner = format!("({ptr_part}{array_inside})");
+    if ret_type.is_empty() {
+        Some(format!("{inner}{after_close}"))
+    } else {
+        Some(format!("{ret_type} {inner}{after_close}"))
+    }
+}
+
+fn infer_detail_from_buffer(
+    outline: &Outline,
+    name_offset_in_text: usize,
+    buffer_snapshot: Option<&BufferSnapshot>,
+) -> Option<SharedString> {
+    let prefix_type = extract_prefix_type(outline, name_offset_in_text);
+
+    let Some(snapshot) = buffer_snapshot else {
+        return prefix_type.map(|detail| {
+            SharedString::from(util::truncate_and_trailoff(&detail, 64))
+        });
+    };
+
+    if let Some(fn_ptr_detail) = infer_c_fn_ptr_detail(outline, snapshot) {
+        let collapsed = fn_ptr_detail
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        return Some(SharedString::from(util::truncate_and_trailoff(
+            &collapsed, 64,
+        )));
+    }
+
+    let end_point = outline.selection_range.end.to_point(snapshot);
+    let line_len = snapshot.line_len(end_point.row);
+    let line_tail: String = if end_point.column < line_len {
+        snapshot
+            .text_for_range(end_point..language::Point::new(end_point.row, line_len))
+            .collect()
+    } else {
+        String::new()
+    };
+    let trimmed_tail = line_tail.trim();
+
+    // Extract a clean single-line signature or type (e.g. `(x: i32) -> bool`, `: Entity<Pane>`, `struct Task *`, `char[16]`).
+    let raw_detail = if trimmed_tail.starts_with('(') {
+        let mut depth = 0usize;
+        let mut close_ix = None;
+        for (ix, ch) in trimmed_tail.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        close_ix = Some(ix + ch.len_utf8());
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let params_and_ret = if let Some(after_paren) = close_ix {
+            let suffix = trimmed_tail[after_paren..].trim();
+            let ret_part = scan_until_top_level_delimiter(
+                suffix.split("where").next().unwrap_or(suffix).trim(),
+            );
+            if ret_part.is_empty() {
+                trimmed_tail[..after_paren].trim().to_string()
+            } else {
+                format!("{} {ret_part}", trimmed_tail[..after_paren].trim())
+            }
+        } else {
+            let cut = trimmed_tail
+                .split('{')
+                .next()
+                .unwrap_or(trimmed_tail)
+                .trim();
+            format!("{cut}…")
+        };
+
+        if let Some(ret_prefix) = prefix_type {
+            format!("{ret_prefix} {params_and_ret}")
+        } else {
+            params_and_ret
+        }
+    } else if let Some(arrays) = extract_contiguous_array_suffix(trimmed_tail) {
+        if let Some(ty) = prefix_type {
+            format!("{ty}{arrays}")
+        } else {
+            arrays
+        }
+    } else if let Some(after_colon) = trimmed_tail.strip_prefix(':') {
+        // Ignore `::` path separators.
+        if after_colon.starts_with(':') {
+            prefix_type?
+        } else {
+            let type_str = scan_until_top_level_delimiter(after_colon);
+            if type_str.is_empty() {
+                prefix_type?
+            } else if let Some(ty) = prefix_type {
+                format!("{ty} : {type_str}")
+            } else {
+                format!(": {type_str}")
+            }
+        }
+    } else {
+        prefix_type?
+    };
+
+    let collapsed = raw_detail.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() || collapsed == "()" {
+        return None;
+    }
+    Some(SharedString::from(util::truncate_and_trailoff(
+        &collapsed, 64,
+    )))
+}
+
+fn symbol_diagnostics(
+    outline: &Outline,
+    buffer_snapshot: Option<&BufferSnapshot>,
+) -> Option<(DiagnosticSeverity, usize)> {
+    let snapshot = buffer_snapshot?;
+    if !snapshot.has_diagnostics() {
+        return None;
+    }
+    let mut top_severity: Option<DiagnosticSeverity> = None;
+    let mut count = 0usize;
+    for entry in snapshot.diagnostic_entries_in_range(outline.range.clone(), false) {
+        let severity = entry.diagnostic.severity;
+        if severity != DiagnosticSeverity::ERROR && severity != DiagnosticSeverity::WARNING {
+            continue;
+        }
+        count += 1;
+        top_severity = match top_severity {
+            Some(DiagnosticSeverity::ERROR) => Some(DiagnosticSeverity::ERROR),
+            _ => Some(severity),
+        };
+    }
+    top_severity.map(|severity| (severity, count))
+}
+
+fn sort_visible_outlines<'a>(visible: &mut Vec<&'a Outline>, sort_mode: OutlineSortMode) {
+    if visible.len() <= 1 || sort_mode == OutlineSortMode::Position {
+        return;
+    }
+
+    struct OutlineTreeNode<'a> {
+        outline: &'a Outline,
+        original_index: usize,
+        children: Vec<OutlineTreeNode<'a>>,
+    }
+
+    fn build_nodes<'a>(
+        slice: &[&'a Outline],
+        index: &mut usize,
+        min_depth: usize,
+    ) -> Vec<OutlineTreeNode<'a>> {
+        let mut nodes = Vec::new();
+        while *index < slice.len() {
+            let outline = slice[*index];
+            if outline.depth < min_depth {
+                break;
+            }
+            let current_index = *index;
+            let current_depth = outline.depth;
+            *index += 1;
+            let children = build_nodes(slice, index, current_depth + 1);
+            nodes.push(OutlineTreeNode {
+                outline,
+                original_index: current_index,
+                children,
+            });
+        }
+        nodes
+    }
+
+    fn sort_nodes(nodes: &mut [OutlineTreeNode<'_>], sort_mode: OutlineSortMode) {
+        for node in nodes.iter_mut() {
+            sort_nodes(&mut node.children, sort_mode);
+        }
+        nodes.sort_by(|left, right| {
+            let left_name = extract_symbol_display(left.outline, None)
+                .name
+                .to_lowercase();
+            let right_name = extract_symbol_display(right.outline, None)
+                .name
+                .to_lowercase();
+            match sort_mode {
+                OutlineSortMode::Position => left.original_index.cmp(&right.original_index),
+                OutlineSortMode::Name => left_name
+                    .cmp(&right_name)
+                    .then_with(|| left.original_index.cmp(&right.original_index)),
+                OutlineSortMode::Kind => {
+                    let left_rank =
+                        symbol_kind_sort_rank(effective_symbol_kind(left.outline, None, None));
+                    let right_rank =
+                        symbol_kind_sort_rank(effective_symbol_kind(right.outline, None, None));
+                    left_rank
+                        .cmp(&right_rank)
+                        .then_with(|| left_name.cmp(&right_name))
+                        .then_with(|| left.original_index.cmp(&right.original_index))
+                }
+            }
+        });
+    }
+
+    fn flatten_nodes<'a>(nodes: Vec<OutlineTreeNode<'a>>, out: &mut Vec<&'a Outline>) {
+        for node in nodes {
+            out.push(node.outline);
+            flatten_nodes(node.children, out);
+        }
+    }
+
+    let mut cursor = 0;
+    let mut roots = build_nodes(visible, &mut cursor, 0);
+    sort_nodes(&mut roots, sort_mode);
+    visible.clear();
+    flatten_nodes(roots, visible);
 }
 
 #[cfg(test)]
@@ -13276,5 +15247,740 @@ test/
             assert_eq!(selection.head(), selection.end);
             (start.buffer_id, (start..end).to_point(buffer))
         })
+    }
+
+    #[gpui::test]
+    async fn test_outline_sort_detail_and_ancestor_filter(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let root = path!("/root");
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            root,
+            json!({
+                "src": {
+                    "lib.rs": indoc!("
+                        struct Zebra {
+                            zeta: usize,
+                            alpha: String,
+                        }
+
+                        impl Zebra {
+                            fn z_method(&self, x: i32) -> bool {
+                                true
+                            }
+
+                            fn a_method(&self) -> usize {
+                                self.zeta
+                            }
+                        }
+
+                        fn alpha_fn() {}
+                    "),
+                }
+            }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [Path::new(root)], cx).await;
+        project.read_with(cx, |project, _| project.languages().add(rust_lang()));
+        let (window, workspace) = add_outline_panel(&project, cx).await;
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        let outline_panel = outline_panel(&workspace, cx);
+        outline_panel.update_in(cx, |panel, window, cx| panel.set_active(true, window, cx));
+
+        let _editor = workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_abs_path(
+                    PathBuf::from(path!("/root/src/lib.rs")),
+                    OpenOptions {
+                        visible: Some(OpenVisible::All),
+                        ..Default::default()
+                    },
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .expect("open lib.rs")
+            .downcast::<Editor>()
+            .expect("editor");
+
+        cx.executor()
+            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.run_until_parked();
+
+        // 1. Verify detail extraction and kind inference on tree-sitter outlines.
+        outline_panel.read_with(cx, |panel, cx| {
+            let mut saw_method_detail = false;
+            let mut saw_field_detail = false;
+            for cached in &panel.cached_entries {
+                if let PanelEntry::Outline(OutlineEntry::Outline(outline)) = &cached.entry {
+                    let snapshot = panel.buffer_snapshot_for_id(outline.range.start.buffer_id, cx);
+                    let display = extract_symbol_display(outline, snapshot.as_ref());
+                    let kind = effective_symbol_kind(outline, snapshot.as_ref(), None);
+                    if display.name.as_ref() == "z_method" {
+                        assert_eq!(kind, Some(SymbolKind::Method));
+                        assert_eq!(
+                            display.detail.as_deref(),
+                            Some("(&self, x: i32) -> bool")
+                        );
+                        saw_method_detail = true;
+                    }
+                    if display.name.as_ref() == "alpha" {
+                        assert_eq!(kind, Some(SymbolKind::Field));
+                        assert_eq!(display.detail.as_deref(), Some(": String"));
+                        saw_field_detail = true;
+                    }
+                }
+            }
+            assert!(saw_method_detail, "expected method signature detail");
+            assert!(saw_field_detail, "expected field type detail");
+        });
+
+        // 2. Verify Name sort preserves parent->child hierarchy while sorting siblings.
+        outline_panel.update_in(cx, |panel, window, cx| {
+            panel.sort_by_name(&SortByName, window, cx);
+        });
+        cx.executor()
+            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.run_until_parked();
+
+        outline_panel.update(cx, |panel, cx| {
+            assert_eq!(
+                display_entries(
+                    &project,
+                    &snapshot(panel, cx),
+                    &panel.cached_entries,
+                    None,
+                    cx,
+                ),
+                indoc!(
+                    "
+outline: fn alpha_fn
+outline: impl Zebra
+  outline: fn a_method
+  outline: fn z_method
+outline: struct Zebra
+  outline: alpha
+  outline: zeta"
+                )
+            );
+        });
+
+        // 3. Verify select_parent navigates from a nested method to its enclosing impl (not index 0).
+        outline_panel.update_in(cx, |panel, window, cx| {
+            let z_method = panel
+                .cached_entries
+                .iter()
+                .find(|entry| {
+                    matches!(
+                        &entry.entry,
+                        PanelEntry::Outline(OutlineEntry::Outline(o))
+                            if o.text.contains("z_method")
+                    )
+                })
+                .expect("z_method entry")
+                .entry
+                .clone();
+            panel.select_entry(z_method, true, window, cx);
+            panel.select_parent(&SelectParent, window, cx);
+            match panel.selected_entry() {
+                Some(PanelEntry::Outline(OutlineEntry::Outline(selected))) => {
+                    assert!(
+                        selected.text.contains("impl Zebra"),
+                        "expected enclosing impl Zebra, got {:?}",
+                        selected.text
+                    );
+                }
+                other => panic!("expected enclosing outline symbol, got {other:?}"),
+            }
+        });
+
+        // 4. Verify single-file filtering preserves ancestor symbol rows.
+        outline_panel.update_in(cx, |panel, window, cx| {
+            panel.filter_editor.update(cx, |editor, cx| {
+                editor.set_text("a_method", window, cx);
+            });
+        });
+        cx.executor()
+            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.run_until_parked();
+
+        outline_panel.update(cx, |panel, cx| {
+            assert_eq!(
+                display_entries(
+                    &project,
+                    &snapshot(panel, cx),
+                    &panel.cached_entries,
+                    None,
+                    cx,
+                ),
+                indoc!(
+                    "
+outline: impl Zebra
+  outline: fn a_method"
+                )
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_outline_c_struct_fields_variables_and_rust_generics(cx: &mut TestAppContext) {
+        let c_source = indoc! {"
+            struct Task {
+                int id;
+                struct ListNode node;
+                struct Task *next;
+                char name[16];
+                unsigned int prio : 8;
+                void (*entry)(void *arg);
+            };
+            typedef struct {
+                const char *port;
+            } UartConfig;
+            typedef struct Task *TaskPtr;
+            static struct Task g_idle_task;
+            struct Task *g_current = 0;
+            enum State {
+                STATE_IDLE,
+            };
+            void schedule(struct Task *curr) {}
+        "};
+
+        let buffer = cx.new(|cx| language::Buffer::local(c_source, cx));
+        let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+
+        let make_outline = |depth: usize,
+                            line: u32,
+                            end_line: u32,
+                            selection_line: u32,
+                            text: &str,
+                            name: &str|
+         -> Outline {
+            let line_text = snapshot
+                .text_for_range(
+                    language::Point::new(selection_line, 0)
+                        ..language::Point::new(selection_line, snapshot.line_len(selection_line)),
+                )
+                .collect::<String>();
+            let name_col = line_text.find(name).expect("name on line") as u32;
+            let name_start = text.rfind(name).expect("name in text");
+            Outline {
+                depth,
+                range: snapshot.anchor_after(language::Point::new(line, 0))
+                    ..snapshot.anchor_before(language::Point::new(
+                        end_line,
+                        snapshot.line_len(end_line),
+                    )),
+                selection_range: snapshot
+                    .anchor_after(language::Point::new(selection_line, name_col))
+                    ..snapshot.anchor_before(language::Point::new(
+                        selection_line,
+                        name_col + name.len() as u32,
+                    )),
+                source_range_for_text: snapshot
+                    .anchor_after(language::Point::new(selection_line, 0))
+                    ..snapshot.anchor_before(language::Point::new(
+                        selection_line,
+                        snapshot.line_len(selection_line),
+                    )),
+                text: SharedString::from(text.to_string()),
+                highlight_ranges: Vec::new(),
+                name_ranges: vec![name_start..name_start + name.len()],
+                body_range: None,
+                annotation_range: None,
+                kind: None,
+                detail: None,
+                deprecated: false,
+            }
+        };
+
+        let struct_task = make_outline(0, 0, 7, 0, "struct Task", "Task");
+        assert_eq!(
+            effective_symbol_kind(&struct_task, Some(&snapshot), None),
+            Some(SymbolKind::Struct)
+        );
+        assert_eq!(extract_symbol_display(&struct_task, Some(&snapshot)).detail, None);
+
+        let field_id = make_outline(1, 1, 1, 1, "int id", "id");
+        assert_eq!(
+            effective_symbol_kind(&field_id, Some(&snapshot), Some(SymbolKind::Struct)),
+            Some(SymbolKind::Field)
+        );
+        assert_eq!(
+            extract_symbol_display(&field_id, Some(&snapshot)).detail.as_deref(),
+            Some("int")
+        );
+
+        let field_node = make_outline(1, 2, 2, 2, "struct ListNode node", "node");
+        assert_eq!(
+            effective_symbol_kind(&field_node, Some(&snapshot), Some(SymbolKind::Struct)),
+            Some(SymbolKind::Field)
+        );
+        assert_eq!(
+            extract_symbol_display(&field_node, Some(&snapshot)).detail.as_deref(),
+            Some("struct ListNode")
+        );
+
+        let field_next = make_outline(1, 3, 3, 3, "struct Task *next", "next");
+        assert_eq!(
+            effective_symbol_kind(&field_next, Some(&snapshot), Some(SymbolKind::Struct)),
+            Some(SymbolKind::Field)
+        );
+        assert_eq!(
+            extract_symbol_display(&field_next, Some(&snapshot)).detail.as_deref(),
+            Some("struct Task *")
+        );
+
+        let field_name = make_outline(1, 4, 4, 4, "char name", "name");
+        assert_eq!(
+            effective_symbol_kind(&field_name, Some(&snapshot), Some(SymbolKind::Struct)),
+            Some(SymbolKind::Field)
+        );
+        assert_eq!(
+            extract_symbol_display(&field_name, Some(&snapshot)).detail.as_deref(),
+            Some("char[16]")
+        );
+
+        let field_prio = make_outline(1, 5, 5, 5, "unsigned int prio", "prio");
+        assert_eq!(
+            effective_symbol_kind(&field_prio, Some(&snapshot), Some(SymbolKind::Struct)),
+            Some(SymbolKind::Field)
+        );
+        assert_eq!(
+            extract_symbol_display(&field_prio, Some(&snapshot)).detail.as_deref(),
+            Some("unsigned int : 8")
+        );
+
+        let field_entry = make_outline(1, 6, 6, 6, "void *entry ( )", "entry");
+        assert_eq!(
+            effective_symbol_kind(&field_entry, Some(&snapshot), Some(SymbolKind::Struct)),
+            Some(SymbolKind::Field)
+        );
+        assert_eq!(
+            extract_symbol_display(&field_entry, Some(&snapshot)).detail.as_deref(),
+            Some("void (*)(void *arg)")
+        );
+
+        let typedef_struct = make_outline(0, 8, 10, 10, "typedef UartConfig", "UartConfig");
+        assert_eq!(
+            effective_symbol_kind(&typedef_struct, Some(&snapshot), None),
+            Some(SymbolKind::Struct)
+        );
+
+        let typedef_alias = make_outline(0, 11, 11, 11, "typedef *TaskPtr", "TaskPtr");
+        assert_eq!(
+            effective_symbol_kind(&typedef_alias, Some(&snapshot), None),
+            Some(SymbolKind::TypeParameter)
+        );
+
+        let global_struct =
+            make_outline(0, 12, 12, 12, "static struct Task g_idle_task", "g_idle_task");
+        assert_eq!(
+            effective_symbol_kind(&global_struct, Some(&snapshot), None),
+            Some(SymbolKind::Variable)
+        );
+        assert_eq!(
+            extract_symbol_display(&global_struct, Some(&snapshot))
+                .detail
+                .as_deref(),
+            Some("struct Task")
+        );
+
+        let global_ptr = make_outline(0, 13, 13, 13, "struct Task *g_current", "g_current");
+        assert_eq!(
+            effective_symbol_kind(&global_ptr, Some(&snapshot), None),
+            Some(SymbolKind::Variable)
+        );
+        assert_eq!(
+            extract_symbol_display(&global_ptr, Some(&snapshot))
+                .detail
+                .as_deref(),
+            Some("struct Task *")
+        );
+
+        let enum_member = make_outline(1, 15, 15, 15, "STATE_IDLE", "STATE_IDLE");
+        assert_eq!(
+            effective_symbol_kind(&enum_member, Some(&snapshot), Some(SymbolKind::Enum)),
+            Some(SymbolKind::EnumMember)
+        );
+
+        let func_schedule = make_outline(0, 17, 17, 17, "void schedule( )", "schedule");
+        assert_eq!(
+            effective_symbol_kind(&func_schedule, Some(&snapshot), None),
+            Some(SymbolKind::Function)
+        );
+        assert_eq!(
+            extract_symbol_display(&func_schedule, Some(&snapshot))
+                .detail
+                .as_deref(),
+            Some("void (struct Task *curr)")
+        );
+
+        // Verify balanced generic and array types in Rust struct fields.
+        let rust_source = indoc! {"
+            pub struct Config {
+                pub map: HashMap<String, Vec<u8>>,
+                pub buf: [u8; 16],
+            }
+        "};
+        let rust_buffer = cx.new(|cx| language::Buffer::local(rust_source, cx));
+        let rust_snapshot = rust_buffer.read_with(cx, |buffer, _| buffer.snapshot());
+        let rust_field_map = Outline {
+            depth: 1,
+            range: rust_snapshot.anchor_after(language::Point::new(1, 4))
+                ..rust_snapshot.anchor_before(language::Point::new(1, 38)),
+            selection_range: rust_snapshot.anchor_after(language::Point::new(1, 8))
+                ..rust_snapshot.anchor_before(language::Point::new(1, 11)),
+            source_range_for_text: rust_snapshot.anchor_after(language::Point::new(1, 4))
+                ..rust_snapshot.anchor_before(language::Point::new(1, 11)),
+            text: SharedString::from("pub map"),
+            highlight_ranges: Vec::new(),
+            name_ranges: vec![4..7],
+            body_range: None,
+            annotation_range: None,
+            kind: None,
+            detail: None,
+            deprecated: false,
+        };
+        assert_eq!(
+            extract_symbol_display(&rust_field_map, Some(&rust_snapshot))
+                .detail
+                .as_deref(),
+            Some(": HashMap<String, Vec<u8>>")
+        );
+
+        let rust_field_buf = Outline {
+            depth: 1,
+            range: rust_snapshot.anchor_after(language::Point::new(2, 4))
+                ..rust_snapshot.anchor_before(language::Point::new(2, 22)),
+            selection_range: rust_snapshot.anchor_after(language::Point::new(2, 8))
+                ..rust_snapshot.anchor_before(language::Point::new(2, 11)),
+            source_range_for_text: rust_snapshot.anchor_after(language::Point::new(2, 4))
+                ..rust_snapshot.anchor_before(language::Point::new(2, 11)),
+            text: SharedString::from("pub buf"),
+            highlight_ranges: Vec::new(),
+            name_ranges: vec![4..7],
+            body_range: None,
+            annotation_range: None,
+            kind: None,
+            detail: None,
+            deprecated: false,
+        };
+        assert_eq!(
+            extract_symbol_display(&rust_field_buf, Some(&rust_snapshot))
+                .detail
+                .as_deref(),
+            Some(": [u8; 16]")
+        );
+
+        // Verify anonymous struct/union/enum tree-sitter labels & kinds.
+        let anon_struct = make_outline(1, 0, 7, 0, "struct", "struct");
+        assert_eq!(
+            effective_symbol_kind(&anon_struct, Some(&snapshot), Some(SymbolKind::Struct)),
+            Some(SymbolKind::Struct)
+        );
+        let anon_display = extract_symbol_display(&anon_struct, Some(&snapshot));
+        assert_eq!(anon_display.name.as_ref(), "(anonymous struct)");
+        assert_eq!(anon_display.detail.as_deref(), Some("struct"));
+    }
+
+    #[gpui::test]
+    async fn test_outline_panel_anonymous_struct_collapse_with_lsp(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/root"),
+            json!({
+                "main.rs": indoc!("
+                    struct Reg {
+                        struct {
+                            int a;
+                            int b;
+                        } named_anon;
+                    };
+                    struct {
+                        int x;
+                        int y;
+                    } g_anon_var;
+                ")
+            }),
+        )
+        .await;
+
+        let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+        let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+        language_registry.add(rust_lang());
+
+        let mut fake_language_servers = language_registry.register_fake_lsp(
+            "Rust",
+            language::FakeLspAdapter {
+                capabilities: lsp::ServerCapabilities {
+                    document_symbol_provider: Some(lsp::OneOf::Left(true)),
+                    ..lsp::ServerCapabilities::default()
+                },
+                initializer: Some(Box::new(|fake_server| {
+                    fake_server
+                        .set_request_handler::<lsp::request::DocumentSymbolRequest, _, _>(
+                            |_, _| async move {
+                                Ok(Some(lsp::DocumentSymbolResponse::Nested(vec![
+                                    #[allow(deprecated)]
+                                    lsp::DocumentSymbol {
+                                        name: "Reg".to_string(),
+                                        detail: Some("struct".to_string()),
+                                        kind: lsp::SymbolKind::CLASS,
+                                        tags: None,
+                                        deprecated: None,
+                                        range: lsp::Range::new(
+                                            lsp::Position::new(0, 0),
+                                            lsp::Position::new(5, 1),
+                                        ),
+                                        selection_range: lsp::Range::new(
+                                            lsp::Position::new(0, 7),
+                                            lsp::Position::new(0, 10),
+                                        ),
+                                        children: Some(vec![
+                                            #[allow(deprecated)]
+                                            lsp::DocumentSymbol {
+                                                name: "(anonymous struct)".to_string(),
+                                                detail: Some("struct".to_string()),
+                                                kind: lsp::SymbolKind::CLASS,
+                                                tags: None,
+                                                deprecated: None,
+                                                range: lsp::Range::new(
+                                                    lsp::Position::new(1, 4),
+                                                    lsp::Position::new(4, 5),
+                                                ),
+                                                selection_range: lsp::Range::new(
+                                                    lsp::Position::new(1, 4),
+                                                    lsp::Position::new(1, 10),
+                                                ),
+                                                children: Some(vec![
+                                                    #[allow(deprecated)]
+                                                    lsp::DocumentSymbol {
+                                                        name: "a".to_string(),
+                                                        detail: Some("int".to_string()),
+                                                        kind: lsp::SymbolKind::FIELD,
+                                                        tags: None,
+                                                        deprecated: None,
+                                                        range: lsp::Range::new(
+                                                            lsp::Position::new(2, 8),
+                                                            lsp::Position::new(2, 13),
+                                                        ),
+                                                        selection_range: lsp::Range::new(
+                                                            lsp::Position::new(2, 12),
+                                                            lsp::Position::new(2, 13),
+                                                        ),
+                                                        children: None,
+                                                    },
+                                                    #[allow(deprecated)]
+                                                    lsp::DocumentSymbol {
+                                                        name: "b".to_string(),
+                                                        detail: Some("int".to_string()),
+                                                        kind: lsp::SymbolKind::FIELD,
+                                                        tags: None,
+                                                        deprecated: None,
+                                                        range: lsp::Range::new(
+                                                            lsp::Position::new(3, 8),
+                                                            lsp::Position::new(3, 13),
+                                                        ),
+                                                        selection_range: lsp::Range::new(
+                                                            lsp::Position::new(3, 12),
+                                                            lsp::Position::new(3, 13),
+                                                        ),
+                                                        children: None,
+                                                    },
+                                                ]),
+                                            },
+                                            #[allow(deprecated)]
+                                            lsp::DocumentSymbol {
+                                                name: "named_anon".to_string(),
+                                                detail: Some("struct (unnamed)".to_string()),
+                                                kind: lsp::SymbolKind::FIELD,
+                                                tags: None,
+                                                deprecated: None,
+                                                range: lsp::Range::new(
+                                                    lsp::Position::new(1, 4),
+                                                    lsp::Position::new(4, 16),
+                                                ),
+                                                selection_range: lsp::Range::new(
+                                                    lsp::Position::new(4, 6),
+                                                    lsp::Position::new(4, 16),
+                                                ),
+                                                children: None,
+                                            },
+                                        ]),
+                                    },
+                                    #[allow(deprecated)]
+                                    lsp::DocumentSymbol {
+                                        name: "(anonymous struct)".to_string(),
+                                        detail: Some("struct".to_string()),
+                                        kind: lsp::SymbolKind::CLASS,
+                                        tags: None,
+                                        deprecated: None,
+                                        range: lsp::Range::new(
+                                            lsp::Position::new(6, 0),
+                                            lsp::Position::new(9, 1),
+                                        ),
+                                        selection_range: lsp::Range::new(
+                                            lsp::Position::new(6, 0),
+                                            lsp::Position::new(6, 6),
+                                        ),
+                                        children: Some(vec![
+                                            #[allow(deprecated)]
+                                            lsp::DocumentSymbol {
+                                                name: "x".to_string(),
+                                                detail: Some("int".to_string()),
+                                                kind: lsp::SymbolKind::FIELD,
+                                                tags: None,
+                                                deprecated: None,
+                                                range: lsp::Range::new(
+                                                    lsp::Position::new(7, 4),
+                                                    lsp::Position::new(7, 9),
+                                                ),
+                                                selection_range: lsp::Range::new(
+                                                    lsp::Position::new(7, 8),
+                                                    lsp::Position::new(7, 9),
+                                                ),
+                                                children: None,
+                                            },
+                                            #[allow(deprecated)]
+                                            lsp::DocumentSymbol {
+                                                name: "y".to_string(),
+                                                detail: Some("int".to_string()),
+                                                kind: lsp::SymbolKind::FIELD,
+                                                tags: None,
+                                                deprecated: None,
+                                                range: lsp::Range::new(
+                                                    lsp::Position::new(8, 4),
+                                                    lsp::Position::new(8, 9),
+                                                ),
+                                                selection_range: lsp::Range::new(
+                                                    lsp::Position::new(8, 8),
+                                                    lsp::Position::new(8, 9),
+                                                ),
+                                                children: None,
+                                            },
+                                        ]),
+                                    },
+                                    #[allow(deprecated)]
+                                    lsp::DocumentSymbol {
+                                        name: "g_anon_var".to_string(),
+                                        detail: Some("struct (unnamed)".to_string()),
+                                        kind: lsp::SymbolKind::VARIABLE,
+                                        tags: None,
+                                        deprecated: None,
+                                        range: lsp::Range::new(
+                                            lsp::Position::new(6, 0),
+                                            lsp::Position::new(9, 12),
+                                        ),
+                                        selection_range: lsp::Range::new(
+                                            lsp::Position::new(9, 2),
+                                            lsp::Position::new(9, 12),
+                                        ),
+                                        children: None,
+                                    },
+                                ])))
+                            },
+                        );
+                })),
+                ..Default::default()
+            },
+        );
+
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.all_languages.defaults.document_symbols =
+                        Some(settings::DocumentSymbols::On);
+                });
+            });
+        });
+
+        let (window, workspace) = add_outline_panel(&project, cx).await;
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        let outline_panel = outline_panel(&workspace, cx);
+        outline_panel.update_in(cx, |panel, window, cx| {
+            panel.set_active(true, window, cx);
+        });
+
+        let _editor = workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_abs_path(
+                    PathBuf::from(path!("/root/main.rs")),
+                    OpenOptions {
+                        visible: Some(OpenVisible::All),
+                        ..Default::default()
+                    },
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .expect("open main.rs");
+
+        let _fake_server = fake_language_servers.next().await.expect("fake lsp");
+        cx.executor()
+            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(200));
+        cx.run_until_parked();
+
+        // Both anonymous structs must have children and collapse cleanly.
+        let anon_entries: Vec<PanelEntry> = outline_panel.read_with(cx, |panel, _cx| {
+            let entries: Vec<_> = panel
+                .cached_entries
+                .iter()
+                .filter_map(|cached| match &cached.entry {
+                    PanelEntry::Outline(OutlineEntry::Outline(outline))
+                        if outline.text.as_ref() == "(anonymous struct)" =>
+                    {
+                        let has_children = panel
+                            .outline_children_cache
+                            .get(&outline.range.start.buffer_id)
+                            .and_then(|map| map.get(&(outline.range.clone(), outline.depth)))
+                            .copied()
+                            .unwrap_or(false);
+                        assert!(
+                            has_children,
+                            "anonymous struct at depth {} must have children",
+                            outline.depth
+                        );
+                        Some(cached.entry.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(entries.len(), 2, "expected 2 anonymous struct entries");
+            entries
+        });
+
+        // Collapse both anonymous structs and verify their fields disappear.
+        outline_panel.update_in(cx, |panel, window, cx| {
+            for entry in &anon_entries {
+                panel.toggle_expanded(entry, window, cx);
+            }
+        });
+        cx.executor()
+            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.run_until_parked();
+
+        outline_panel.update(cx, |panel, cx| {
+            assert_eq!(
+                display_entries(
+                    &project,
+                    &snapshot(panel, cx),
+                    &panel.cached_entries,
+                    None,
+                    cx,
+                ),
+                indoc!(
+                    "
+outline: struct Reg
+  outline: (anonymous struct)
+  outline: } named_anon
+outline: (anonymous struct)
+outline: } g_anon_var"
+                )
+            );
+        });
     }
 }

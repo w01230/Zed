@@ -46,35 +46,83 @@ impl ElevationIndex {
             ElevationIndex::Surface => vec![],
             ElevationIndex::EditorSurface => vec![],
 
-            ElevationIndex::ElevatedSurface => vec![
-                BoxShadow::new(px(0.), px(2.), hsla(0., 0., 0., 0.12)).blur_radius(px(3.)),
-                BoxShadow::new(
-                    px(0.),
-                    px(1.),
-                    hsla(0., 0., 0., if is_light { 0.03 } else { 0.06 }),
-                ),
-            ],
+            ElevationIndex::ElevatedSurface => {
+                if cfg!(target_os = "macos") {
+                    if is_light {
+                        vec![
+                            BoxShadow::new(px(0.), px(1.), hsla(0., 0., 0., 0.06))
+                                .blur_radius(px(2.)),
+                            BoxShadow::new(px(0.), px(4.), hsla(0., 0., 0., 0.08))
+                                .blur_radius(px(12.)),
+                            BoxShadow::new(px(0.), px(12.), hsla(0., 0., 0., 0.10))
+                                .blur_radius(px(28.)),
+                        ]
+                    } else {
+                        vec![
+                            BoxShadow::new(px(0.), px(1.), hsla(0., 0., 0., 0.32))
+                                .blur_radius(px(2.)),
+                            BoxShadow::new(px(0.), px(4.), hsla(0., 0., 0., 0.28))
+                                .blur_radius(px(12.)),
+                            BoxShadow::new(px(0.), px(12.), hsla(0., 0., 0., 0.36))
+                                .blur_radius(px(28.)),
+                        ]
+                    }
+                } else {
+                    vec![
+                        BoxShadow::new(px(0.), px(2.), hsla(0., 0., 0., 0.12)).blur_radius(px(3.)),
+                        BoxShadow::new(
+                            px(0.),
+                            px(1.),
+                            hsla(0., 0., 0., if is_light { 0.03 } else { 0.06 }),
+                        ),
+                    ]
+                }
+            }
 
-            ElevationIndex::ModalSurface => vec![
-                BoxShadow::new(
-                    px(0.),
-                    px(2.),
-                    hsla(0., 0., 0., if is_light { 0.06 } else { 0.12 }),
-                )
-                .blur_radius(px(3.)),
-                BoxShadow::new(
-                    px(0.),
-                    px(3.),
-                    hsla(0., 0., 0., if is_light { 0.06 } else { 0.08 }),
-                )
-                .blur_radius(px(6.)),
-                BoxShadow::new(px(0.), px(6.), hsla(0., 0., 0., 0.04)).blur_radius(px(12.)),
-                BoxShadow::new(
-                    px(0.),
-                    px(1.),
-                    hsla(0., 0., 0., if is_light { 0.04 } else { 0.12 }),
-                ),
-            ],
+            ElevationIndex::ModalSurface => {
+                if cfg!(target_os = "macos") {
+                    if is_light {
+                        vec![
+                            BoxShadow::new(px(0.), px(1.), hsla(0., 0., 0., 0.08))
+                                .blur_radius(px(2.)),
+                            BoxShadow::new(px(0.), px(8.), hsla(0., 0., 0., 0.12))
+                                .blur_radius(px(20.)),
+                            BoxShadow::new(px(0.), px(20.), hsla(0., 0., 0., 0.16))
+                                .blur_radius(px(44.)),
+                        ]
+                    } else {
+                        vec![
+                            BoxShadow::new(px(0.), px(1.), hsla(0., 0., 0., 0.40))
+                                .blur_radius(px(2.)),
+                            BoxShadow::new(px(0.), px(8.), hsla(0., 0., 0., 0.36))
+                                .blur_radius(px(20.)),
+                            BoxShadow::new(px(0.), px(20.), hsla(0., 0., 0., 0.48))
+                                .blur_radius(px(44.)),
+                        ]
+                    }
+                } else {
+                    vec![
+                        BoxShadow::new(
+                            px(0.),
+                            px(2.),
+                            hsla(0., 0., 0., if is_light { 0.06 } else { 0.12 }),
+                        )
+                        .blur_radius(px(3.)),
+                        BoxShadow::new(
+                            px(0.),
+                            px(3.),
+                            hsla(0., 0., 0., if is_light { 0.06 } else { 0.08 }),
+                        )
+                        .blur_radius(px(6.)),
+                        BoxShadow::new(px(0.), px(6.), hsla(0., 0., 0., 0.04)).blur_radius(px(12.)),
+                        BoxShadow::new(
+                            px(0.),
+                            px(1.),
+                            hsla(0., 0., 0., if is_light { 0.04 } else { 0.12 }),
+                        ),
+                    ]
+                }
+            }
 
             _ => vec![],
         }

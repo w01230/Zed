@@ -50,9 +50,14 @@ impl Render for Breadcrumbs {
         let element = h_flex()
             .id("breadcrumb-container")
             .flex_grow_1()
-            .h_8()
-            .overflow_x_scroll()
-            .text_ui(cx);
+            .map(|this| {
+                if cfg!(target_os = "macos") {
+                    this.h(px(22.)).text_ui_sm(cx)
+                } else {
+                    this.h_8().text_ui(cx)
+                }
+            })
+            .overflow_x_scroll();
 
         let Some(active_item) = self.active_item.as_ref() else {
             return element.into_any_element();

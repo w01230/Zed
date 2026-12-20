@@ -216,11 +216,16 @@ where
     div().pl_2().pt_2p5().child(
         v_flex()
             .elevation_2(app)
+            .when(cfg!(target_os = "macos"), |this| this.rounded(px(7.)))
             .font(ui_font)
-            .text_ui(app)
+            .map(|this| {
+                if cfg!(target_os = "macos") {
+                    this.text_ui_sm(app).py_0p5().px_2()
+                } else {
+                    this.text_ui(app).py_1().px_2()
+                }
+            })
             .text_color(app.theme().colors().text)
-            .py_1()
-            .px_2()
             .map(|el| f(el, cx)),
     )
 }

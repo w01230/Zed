@@ -417,6 +417,22 @@ impl EditorElement {
         ));
         window.paint_quad(fill(border_bounds, cx.theme().colors().border_variant));
 
+        if cfg!(target_os = "macos") {
+            let is_light = cx.theme().appearance() == theme::Appearance::Light;
+            let base_alpha = if is_light { 0.08 } else { 0.24 };
+            let shadow_steps = 5;
+            for step in 0..shadow_steps {
+                let falloff = 1.0 - (step as f32 / shadow_steps as f32);
+                let alpha = base_alpha * falloff * falloff;
+                let band_top = border_top + separator_height + px(step as f32);
+                let band_bounds = Bounds::from_corners(
+                    point(layout.gutter_hitbox.bounds.left(), band_top),
+                    point(text_bounds.right(), band_top + px(1.)),
+                );
+                window.paint_quad(fill(band_bounds, gpui::hsla(0., 0., 0., alpha)));
+            }
+        }
+
         layout.sticky_headers = Some(sticky_headers);
     }
 }
@@ -463,7 +479,14 @@ impl StickyHeaders {
                 );
             });
 
-            window.set_cursor_style(CursorStyle::IBeam, &line.hitbox);
+            window.set_cursor_style(
+                if cfg!(target_os = "macos") {
+                    CursorStyle::PointingHand
+                } else {
+                    CursorStyle::IBeam
+                },
+                &line.hitbox,
+            );
         }
     }
 }

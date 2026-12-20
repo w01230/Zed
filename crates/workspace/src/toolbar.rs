@@ -116,27 +116,49 @@ impl Render for Toolbar {
         let has_left_items = self.left_items().count() > 0;
         let has_right_items = self.right_items().count() > 0;
 
+        let is_macos = cfg!(target_os = "macos");
+
         v_flex()
             .group("toolbar")
             .relative()
-            .py(DynamicSpacing::Base06.rems(cx))
-            .px(DynamicSpacing::Base08.rems(cx))
+            .map(|this| {
+                if is_macos {
+                    this.py(px(2.)).px(px(10.))
+                } else {
+                    this.py(DynamicSpacing::Base06.rems(cx))
+                        .px(DynamicSpacing::Base08.rems(cx))
+                }
+            })
             .when(has_left_items || has_right_items, |this| {
-                this.gap(DynamicSpacing::Base06.rems(cx))
+                if is_macos {
+                    this.gap(px(4.))
+                } else {
+                    this.gap(DynamicSpacing::Base06.rems(cx))
+                }
             })
             .border_b_1()
-            .border_color(cx.theme().colors().border_variant)
+            .border_color(if is_macos {
+                cx.theme().colors().border_variant.opacity(0.6)
+            } else {
+                cx.theme().colors().border_variant
+            })
             .bg(cx.theme().colors().toolbar_background)
             .when(has_left_items || has_right_items, |this| {
                 this.child(
                     h_flex()
-                        .items_start()
+                        .map(|row| if is_macos { row.items_center() } else { row.items_start() })
                         .justify_between()
                         .gap(DynamicSpacing::Base08.rems(cx))
                         .when(has_left_items, |this| {
                             this.child(
                                 h_flex()
-                                    .min_h_8()
+                                    .map(|left| {
+                                        if is_macos {
+                                            left.min_h(px(22.))
+                                        } else {
+                                            left.min_h_8()
+                                        }
+                                    })
                                     .flex_auto()
                                     .justify_start()
                                     .overflow_x_hidden()
@@ -146,7 +168,7 @@ impl Render for Toolbar {
                         .when(has_right_items, |this| {
                             this.child(
                                 h_flex()
-                                    .h_8()
+                                    .map(|right| if is_macos { right.h(px(22.)) } else { right.h_8() })
                                     .flex_row_reverse()
                                     .when(has_left_items, |this| this.flex_none())
                                     .justify_end()

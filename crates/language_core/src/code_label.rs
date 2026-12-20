@@ -1,7 +1,7 @@
 use crate::highlight_map::HighlightId;
 use std::ops::Range;
 
-#[derive(Debug, Eq, PartialEq, Copy, Clone)]
+#[derive(Debug, Eq, PartialEq, PartialOrd, Ord, Hash, Copy, Clone)]
 pub enum SymbolKind {
     File,
     Module,

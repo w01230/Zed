@@ -69,15 +69,19 @@ pub(super) fn render_local_action_button<T: 'static, A: Action>(
 }
 
 pub(crate) fn input_base_styles(border_color: Hsla, map: impl FnOnce(Div) -> Div) -> Div {
-    h_flex()
+    let base = h_flex()
         .map(map)
         .min_w_32()
-        .min_h_8()
         .pl_2()
         .pr_1()
         .border_1()
         .border_color(border_color)
-        .rounded_md()
+        .rounded_md();
+    if cfg!(target_os = "macos") {
+        base.min_h(px(26.))
+    } else {
+        base.min_h_8()
+    }
 }
 pub(crate) fn filter_search_results_input(
     border_color: Hsla,
@@ -116,7 +120,11 @@ pub(crate) fn render_text_input(
         font_family: settings.buffer_font.family.clone(),
         font_features: settings.buffer_font.features.clone(),
         font_fallbacks: settings.buffer_font.fallbacks.clone(),
-        font_size: rems(0.875).into(),
+        font_size: if cfg!(target_os = "macos") {
+            rems(0.8125).into()
+        } else {
+            rems(0.875).into()
+        },
         font_weight: settings.buffer_font.weight,
         line_height: relative(1.3),
         ..TextStyle::default()

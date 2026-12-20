@@ -19,7 +19,7 @@ use settings::Settings;
 use std::sync::Arc;
 use ui::prelude::*;
 
-pub const HANDLE_HITBOX_SIZE: f32 = 4.0;
+pub const HANDLE_HITBOX_SIZE: f32 = if cfg!(target_os = "macos") { 6.0 } else { 4.0 };
 const HORIZONTAL_MIN_SIZE: f32 = 80.;
 const VERTICAL_MIN_SIZE: f32 = 100.;
 
@@ -1076,8 +1076,8 @@ mod element {
 
     use gpui::{
         Along, AnyElement, App, Axis, BorderStyle, Bounds, Element, GlobalElementId,
-        HitboxBehavior, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
-        Size, Style, WeakEntity, Window, px, relative, size,
+        HitboxBehavior, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
+        ParentElement, Pixels, Point, Size, Style, WeakEntity, Window, px, relative, size,
     };
     use gpui::{CursorStyle, Hitbox};
     use parking_lot::Mutex;
@@ -1093,6 +1093,13 @@ mod element {
     use super::{HANDLE_HITBOX_SIZE, HORIZONTAL_MIN_SIZE, VERTICAL_MIN_SIZE};
 
     const DIVIDER_SIZE: f32 = 1.0;
+    const ACTIVE_DIVIDER_SIZE: f32 = 2.0;
+
+    #[derive(Default)]
+    struct PaneAxisInteractionState {
+        dragged_handle: Option<usize>,
+        hovered_handle: Option<usize>,
+    }
 
     pub(super) fn pane_axis(
         axis: Axis,
@@ -1128,7 +1135,7 @@ mod element {
     }
 
     pub struct PaneAxisLayout {
-        dragged_handle: Rc<RefCell<Option<usize>>>,
+        interaction: Rc<RefCell<PaneAxisInteractionState>>,
         children: Vec<PaneAxisChildLayout>,
     }
 
@@ -1319,10 +1326,11 @@ mod element {
             window: &mut Window,
             cx: &mut App,
         ) -> PaneAxisLayout {
-            let dragged_handle = window.with_element_state::<Rc<RefCell<Option<usize>>>, _>(
+            let interaction = window.with_element_state::<Rc<RefCell<PaneAxisInteractionState>>, _>(
                 global_id.unwrap(),
                 |state, _cx| {
-                    let state = state.unwrap_or_else(|| Rc::new(RefCell::new(None)));
+                    let state =
+                        state.unwrap_or_else(|| Rc::new(RefCell::new(PaneAxisInteractionState::default())));
                     (state.clone(), state)
                 },
             );
@@ -1340,7 +1348,7 @@ mod element {
             bounding_boxes.clear();
 
             let mut layout = PaneAxisLayout {
-                dragged_handle,
+                interaction,
                 children: Vec::new(),
             };
             for (ix, mut child) in mem::take(&mut self.children).into_iter().enumerate() {
@@ -1459,29 +1467,54 @@ mod element {
                         Axis::Horizontal => CursorStyle::ResizeColumn,
                     };
 
-                    if layout
-                        .dragged_handle
-                        .borrow()
-                        .is_some_and(|dragged_ix| dragged_ix == ix)
-                    {
+                    let (is_dragged, is_hovered) = {
+                        let interaction = layout.interaction.borrow();
+                        (
+                            interaction.dragged_handle == Some(ix),
+                            interaction.hovered_handle == Some(ix)
+                                || handle.hitbox.is_hovered(window),
+                        )
+                    };
+
+                    if is_dragged {
                         window.set_window_cursor_style(cursor_style);
                     } else {
                         window.set_cursor_style(cursor_style, &handle.hitbox);
                     }
 
-                    window.paint_quad(gpui::fill(
-                        handle.divider_bounds,
-                        cx.theme().colors().pane_group_border,
-                    ));
+                    if cfg!(target_os = "macos") && (is_dragged || is_hovered) {
+                        let highlight_color = cx
+                            .theme()
+                            .colors()
+                            .border_focused
+                            .opacity(if is_dragged { 0.85 } else { 0.55 });
+                        let highlight_bounds = Bounds {
+                            origin: handle.divider_bounds.origin.apply_along(self.axis, |val| {
+                                val - px((ACTIVE_DIVIDER_SIZE - DIVIDER_SIZE) / 2.)
+                            }),
+                            size: handle
+                                .divider_bounds
+                                .size
+                                .apply_along(self.axis, |_| px(ACTIVE_DIVIDER_SIZE)),
+                        };
+                        window.paint_quad(gpui::fill(highlight_bounds, highlight_color));
+                    } else {
+                        let divider_color = if cfg!(target_os = "macos") {
+                            cx.theme().colors().border_variant
+                        } else {
+                            cx.theme().colors().pane_group_border
+                        };
+                        window.paint_quad(gpui::fill(handle.divider_bounds, divider_color));
+                    }
 
                     window.on_mouse_event({
-                        let dragged_handle = layout.dragged_handle.clone();
+                        let interaction = layout.interaction.clone();
                         let flexes = self.flexes.clone();
                         let workspace = self.workspace.clone();
                         let handle_hitbox = handle.hitbox.clone();
                         move |e: &MouseDownEvent, phase, window, cx| {
                             if phase.bubble() && handle_hitbox.is_hovered(window) {
-                                dragged_handle.replace(Some(ix));
+                                interaction.borrow_mut().dragged_handle = Some(ix);
                                 if e.click_count >= 2 {
                                     let mut borrow = flexes.lock();
                                     *borrow = vec![1.; borrow.len()];
@@ -1490,6 +1523,8 @@ mod element {
                                         .log_err();
 
                                     window.refresh();
+                                } else if cfg!(target_os = "macos") {
+                                    window.refresh();
                                 }
                                 cx.stop_propagation();
                             }
@@ -1497,13 +1532,17 @@ mod element {
                     });
                     window.on_mouse_event({
                         let workspace = self.workspace.clone();
-                        let dragged_handle = layout.dragged_handle.clone();
+                        let interaction = layout.interaction.clone();
                         let flexes = self.flexes.clone();
                         let child_bounds = child.bounds;
                         let axis = self.axis;
+                        let handle_hitbox = handle.hitbox.clone();
                         move |e: &MouseMoveEvent, phase, window, cx| {
-                            let dragged_handle = dragged_handle.borrow();
-                            if phase.bubble() && *dragged_handle == Some(ix) {
+                            if !phase.bubble() {
+                                return;
+                            }
+                            let is_dragged = interaction.borrow().dragged_handle == Some(ix);
+                            if is_dragged {
                                 Self::compute_resize(
                                     &flexes,
                                     e,
@@ -1514,7 +1553,17 @@ mod element {
                                     workspace.clone(),
                                     window,
                                     cx,
-                                )
+                                );
+                            } else if cfg!(target_os = "macos") {
+                                let hovered = handle_hitbox.is_hovered(window);
+                                let mut state = interaction.borrow_mut();
+                                if hovered && state.hovered_handle != Some(ix) {
+                                    state.hovered_handle = Some(ix);
+                                    window.refresh();
+                                } else if !hovered && state.hovered_handle == Some(ix) {
+                                    state.hovered_handle = None;
+                                    window.refresh();
+                                }
                             }
                         }
                     });
@@ -1522,13 +1571,27 @@ mod element {
             }
 
             window.on_mouse_event({
-                let dragged_handle = layout.dragged_handle.clone();
-                move |_: &MouseUpEvent, phase, _window, _cx| {
+                let interaction = layout.interaction.clone();
+                move |_: &MouseUpEvent, phase, window, _cx| {
                     if phase.bubble() {
-                        dragged_handle.replace(None);
+                        let mut state = interaction.borrow_mut();
+                        if state.dragged_handle.take().is_some() && cfg!(target_os = "macos") {
+                            window.refresh();
+                        }
                     }
                 }
             });
+            if cfg!(target_os = "macos") {
+                window.on_mouse_event({
+                    let interaction = layout.interaction.clone();
+                    move |_: &MouseExitEvent, phase, window, _cx| {
+                        if phase.bubble() && interaction.borrow_mut().hovered_handle.take().is_some()
+                        {
+                            window.refresh();
+                        }
+                    }
+                });
+            }
         }
     }
 

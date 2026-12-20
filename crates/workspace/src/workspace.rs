@@ -7964,6 +7964,21 @@ impl Workspace {
                 });
             }
         }
+
+        if cfg!(target_os = "macos") {
+            cx.notify();
+            gpui::App::notify(cx, self.status_bar.entity_id());
+            gpui::App::notify(cx, self.left_dock.entity_id());
+            if let Some(titlebar) = &self.titlebar_item {
+                gpui::App::notify(cx, titlebar.entity_id());
+            }
+            if let Some(accessory) = &self.traffic_light_accessory_item {
+                gpui::App::notify(cx, accessory.entity_id());
+            }
+            for pane in &self.panes {
+                gpui::App::notify(cx, pane.entity_id());
+            }
+        }
     }
 
     pub fn active_call(&self) -> Option<&dyn AnyActiveCall> {
@@ -10452,6 +10467,8 @@ impl Render for Workspace {
                 )
             })
             .when(render_fallback_top_bar, |this| {
+                let is_window_inactive =
+                    cfg!(target_os = "macos") && !window.is_window_active();
                 this.child(ui::utils::apply_window_drag_handlers(
                     h_flex()
                         .id("traffic-light-top-bar")
@@ -10462,7 +10479,11 @@ impl Render for Workspace {
                         .pl(px(ui::utils::TRAFFIC_LIGHT_PADDING))
                         .items_center()
                         .overflow_hidden()
-                        .bg(colors.tab_bar_background)
+                        .bg(if is_window_inactive {
+                            colors.title_bar_inactive_background
+                        } else {
+                            colors.tab_bar_background
+                        })
                         .when_some(
                             self.traffic_light_accessory_item.clone(),
                             |bar, accessory| {
@@ -10503,9 +10524,18 @@ impl Render for Workspace {
                             .flex()
                             .flex_col()
                             .overflow_hidden()
-                            .border_t_1()
+                            .when(
+                                !cfg!(target_os = "macos")
+                                    || self.titlebar_item.is_some()
+                                    || render_fallback_top_bar,
+                                |this| this.border_t_1(),
+                            )
                             .border_b_1()
-                            .border_color(colors.border)
+                            .border_color(if cfg!(target_os = "macos") {
+                                colors.border_variant
+                            } else {
+                                colors.border
+                            })
                             .child({
                                 let this = cx.entity();
                                 canvas(

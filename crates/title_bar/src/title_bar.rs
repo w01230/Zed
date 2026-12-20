@@ -289,7 +289,7 @@ impl TrafficLightGitStatus {
 }
 
 impl Render for TrafficLightGitStatus {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !ProjectSettings::get_global(cx).git.enabled.status
             || !TitleBarSettings::get_global(cx).show_branch_name
         {
@@ -451,6 +451,8 @@ impl Render for TrafficLightGitStatus {
             })
             .anchor(Anchor::TopLeft);
 
+        let is_window_inactive = cfg!(target_os = "macos") && !window.is_window_active();
+
         h_flex()
             .debug_selector(|| "traffic-light-git-status".into())
             .h_full()
@@ -458,7 +460,8 @@ impl Render for TrafficLightGitStatus {
             .items_center()
             .gap_1()
             .pr_1p5()
-            .child(Divider::vertical().color(DividerColor::Border))
+            .when(is_window_inactive, |this| this.opacity(0.55))
+            .child(Divider::vertical().color(DividerColor::BorderVariant))
             .child(
                 div()
                     .min_w_0()

@@ -1321,13 +1321,34 @@ impl Dock {
 }
 
 impl Render for Dock {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dispatch_context = Self::dispatch_context(cx);
         if let Some(entry) = self.visible_entry() {
             let position = self.position;
+            let sash_hover_color = cx.theme().colors().border_focused.opacity(0.55);
             let create_resize_handle = || {
+                let is_vertical_edge = matches!(position, DockPosition::Left | DockPosition::Right);
                 let handle = div()
                     .id("resize-handle")
+                    .group("dock-resize-handle")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .map(|indicator| {
+                                if is_vertical_edge {
+                                    indicator.h_full().w(px(2.))
+                                } else {
+                                    indicator.w_full().h(px(2.))
+                                }
+                            })
+                            .when(cfg!(target_os = "macos"), |indicator| {
+                                indicator.group_hover("dock-resize-handle", |style| {
+                                    style.bg(sash_hover_color)
+                                })
+                            }),
+                    )
                     .on_drag(DraggedDock(position), |dock, _, _, cx| {
                         cx.stop_propagation();
                         cx.new(|_| dock.clone())
@@ -1386,6 +1407,12 @@ impl Render for Dock {
 
             let show_traffic_light_header =
                 self.position == DockPosition::Left && self.has_macos_traffic_lights;
+            let border_color = if cfg!(target_os = "macos") {
+                cx.theme().colors().border_variant
+            } else {
+                cx.theme().colors().border
+            };
+            let is_window_inactive = cfg!(target_os = "macos") && !window.is_window_active();
 
             div()
                 .id("dock-panel")
@@ -1394,7 +1421,7 @@ impl Render for Dock {
                 .focus_follows_mouse(WorkspaceSettings::get_global(cx).focus_follows_mouse, cx)
                 .flex()
                 .bg(cx.theme().colors().panel_background)
-                .border_color(cx.theme().colors().border)
+                .border_color(border_color)
                 .overflow_hidden()
                 .map(|this| match self.position().axis() {
                     // Width and height are always set on the workspace wrapper in
@@ -1426,7 +1453,8 @@ impl Render for Dock {
                                     .overflow_hidden()
                                     .bg(cx.theme().colors().panel_background)
                                     .border_b_1()
-                                    .border_color(cx.theme().colors().border)
+                                    .border_color(border_color)
+                                    .when(is_window_inactive, |header| header.opacity(0.68))
                                     .when_some(
                                         self.traffic_light_accessory.clone(),
                                         |header, accessory| {
