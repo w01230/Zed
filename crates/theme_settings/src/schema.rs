@@ -1113,6 +1113,18 @@ mod tests {
         let raw = include_bytes!("../../../assets/themes/cursor/cursor.json");
         let family: crate::ThemeFamilyContent =
             serde_json::from_slice(raw).expect("cursor.json should deserialize cleanly");
+        for theme in &family.themes {
+            for (token, style) in &theme.style.syntax {
+                if let Some(color_str) = &style.color {
+                    let parsed = parse_color(color_str);
+                    assert_eq!(
+                        parsed.a, 1.0,
+                        "syntax token `{token}` in `{}` must be opaque",
+                        theme.name
+                    );
+                }
+            }
+        }
         let refined = crate::refine_theme_family(family);
         let names: Vec<&str> = refined
             .themes
@@ -1121,11 +1133,45 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["Cursor Dark", "Cursor Light"]);
         let dark = &refined.themes[0];
+        let light = &refined.themes[1];
         assert_eq!(dark.styles.colors.panel_background, parse_color("#141414ff"));
         assert_eq!(
             dark.styles.colors.editor_background,
             parse_color("#191919ff")
         );
         assert_eq!(dark.styles.accents.0.len(), 6);
+
+        // GPUI blends syntax highlight colors over editor.foreground, so syntax colors must be
+        // opaque (pre-composited over editor.background) or comments wash out to foreground color.
+        assert_eq!(
+            dark.styles
+                .syntax
+                .style_for_name("comment")
+                .and_then(|style| style.color),
+            Some(parse_color("#9d9d9dff"))
+        );
+        assert_eq!(
+            dark.styles
+                .syntax
+                .style_for_name("comment.doc")
+                .and_then(|style| style.color),
+            Some(parse_color("#9d9d9dff"))
+        );
+        assert_eq!(
+            light
+                .styles
+                .syntax
+                .style_for_name("comment")
+                .and_then(|style| style.color),
+            Some(parse_color("#777777ff"))
+        );
+        assert_eq!(
+            light
+                .styles
+                .syntax
+                .style_for_name("comment.doc")
+                .and_then(|style| style.color),
+            Some(parse_color("#777777ff"))
+        );
     }
 }

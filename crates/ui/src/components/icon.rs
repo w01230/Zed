@@ -135,6 +135,8 @@ pub fn git_hosting_provider_icon(provider_name: &str) -> IconName {
 enum IconSource {
     /// An SVG embedded in the Zed binary.
     Embedded(SharedString),
+    /// A polychrome image/SVG embedded in the Zed binary (loaded via `img()`).
+    EmbeddedImage(SharedString),
     /// An image file located at the specified path.
     ///
     /// Currently our SVG renderer is missing support for rendering polychrome SVGs.
@@ -168,12 +170,15 @@ impl Icon {
     }
 
     /// Create an icon from a path. Uses a heuristic to determine if it's embedded or external:
-    /// - Paths starting with "icons/" are treated as embedded SVGs
+    /// - Paths starting with "icons/" are treated as embedded monochrome SVGs
+    /// - Paths starting with "images/" are treated as embedded polychrome images/SVGs
     /// - Other paths are treated as external raster images (from icon themes)
     pub fn from_path(path: impl Into<SharedString>) -> Self {
         let path = path.into();
         let source = if path.starts_with("icons/") {
             IconSource::Embedded(path)
+        } else if path.starts_with("images/") {
+            IconSource::EmbeddedImage(path)
         } else {
             IconSource::External(Arc::from(PathBuf::from(path.as_ref())))
         };
@@ -199,8 +204,14 @@ impl Icon {
     }
 
     pub fn preload(&self, cx: &mut App) {
-        if let IconSource::External(path) = &self.source {
-            drop(cx.fetch_asset::<ImgResourceLoader>(&Resource::Path(path.clone())));
+        match &self.source {
+            IconSource::External(path) => {
+                drop(cx.fetch_asset::<ImgResourceLoader>(&Resource::Path(path.clone())));
+            }
+            IconSource::EmbeddedImage(path) => {
+                drop(cx.fetch_asset::<ImgResourceLoader>(&Resource::Embedded(path.clone())));
+            }
+            IconSource::Embedded(_) | IconSource::ExternalSvg(_) => {}
         }
     }
 
@@ -250,6 +261,13 @@ impl RenderOnce for Icon {
         let color = self.color.color(cx);
         let svg = match self.source {
             IconSource::Embedded(path) => svg().path(path),
+            IconSource::EmbeddedImage(path) => {
+                return img(path)
+                    .size(self.size)
+                    .flex_none()
+                    .text_color(color)
+                    .into_any_element();
+            }
             IconSource::ExternalSvg(path) => svg().external_path(path),
             IconSource::External(path) => {
                 return img(path)

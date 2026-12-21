@@ -3,7 +3,7 @@ use std::{path::Path, str};
 
 use gpui::{App, SharedString};
 use settings_content::FolderIndicator;
-use theme::{GlobalTheme, IconTheme, ThemeRegistry};
+use theme::{Appearance, DEFAULT_ICON_THEME_NAME, GlobalTheme, IconTheme, ThemeRegistry};
 use util::paths::PathExt;
 
 #[derive(Debug)]
@@ -113,17 +113,20 @@ impl FileIcons {
     }
 
     pub fn get_folder_icon(expanded: bool, path: &Path, cx: &App) -> Option<SharedString> {
-        fn get_folder_icon(
+        fn named_folder_icon_from_theme(
             icon_theme: &Arc<IconTheme>,
-            path: &Path,
+            name: &str,
             expanded: bool,
         ) -> Option<SharedString> {
-            let name = path.file_name()?.to_str()?.trim();
-            if name.is_empty() {
-                return None;
-            }
-
-            let directory_icons = icon_theme.named_directory_icons.get(name)?;
+            let directory_icons = icon_theme
+                .named_directory_icons
+                .get(name)
+                .or_else(|| {
+                    name.bytes()
+                        .any(|byte| byte.is_ascii_uppercase())
+                        .then(|| name.to_ascii_lowercase())
+                        .and_then(|lowercase| icon_theme.named_directory_icons.get(&lowercase))
+                })?;
 
             if expanded {
                 directory_icons.expanded.clone()
@@ -132,16 +135,33 @@ impl FileIcons {
             }
         }
 
-        get_folder_icon(GlobalTheme::icon_theme(cx), path, expanded)
-            .or_else(|| {
-                Self::default_icon_theme(cx)
-                    .and_then(|icon_theme| get_folder_icon(&icon_theme, path, expanded))
-            })
-            .or_else(|| {
-                // If we can't find a specific folder icon for the folder at the given path, fall back to the generic folder
-                // icon.
-                Self::get_generic_folder_icon(expanded, cx)
-            })
+        let name = path
+            .file_name()
+            .and_then(|file_name| file_name.to_str())
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+
+        let active_icon_theme = GlobalTheme::icon_theme(cx);
+        let appearance = if active_icon_theme.name.as_ref() == DEFAULT_ICON_THEME_NAME {
+            GlobalTheme::theme(cx).appearance()
+        } else {
+            active_icon_theme.appearance
+        };
+
+        name.and_then(|name| {
+            named_folder_icon_from_theme(active_icon_theme, name, expanded)
+                .or_else(|| {
+                    Self::default_icon_theme(cx).and_then(|icon_theme| {
+                        named_folder_icon_from_theme(&icon_theme, name, expanded)
+                    })
+                })
+                .or_else(|| bundled_named_folder_icon(name, appearance))
+        })
+        .or_else(|| {
+            // If we can't find a specific folder icon for the folder at the given path, fall back to the generic folder
+            // icon.
+            Self::get_generic_folder_icon(expanded, cx)
+        })
     }
 
     fn get_generic_folder_icon(expanded: bool, cx: &App) -> Option<SharedString> {
@@ -198,6 +218,170 @@ impl FileIcons {
     }
 }
 
+fn bundled_named_folder_icon(name: &str, appearance: Appearance) -> Option<SharedString> {
+    let lowercase_storage;
+    let normalized = if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        lowercase_storage = name.to_ascii_lowercase();
+        lowercase_storage.as_str()
+    } else {
+        name
+    };
+
+    let (dark_path, light_path) = match normalized {
+        "android" => (
+            "images/folder_icons/folder_android_dark.svg",
+            "images/folder_icons/folder_android_light.svg",
+        ),
+        "classes" => (
+            "images/folder_icons/folder_compiled_dark.svg",
+            "images/folder_icons/folder_compiled_light.svg",
+        ),
+        "database" | "db" => (
+            "images/folder_icons/folder_database_dark.svg",
+            "images/folder_icons/folder_database_light.svg",
+        ),
+        "docs" | "doc" | "documentation" | "man" | "legal" => (
+            "images/folder_icons/folder_docs_dark.svg",
+            "images/folder_icons/folder_docs_light.svg",
+        ),
+        "build" | "dist" | "out" | "target" | "node_modules" | ".next" | ".nuxt"
+        | ".svelte-kit" | ".turbo" | ".cache" | "coverage" | ".venv" | "venv" | "__pycache__"
+        | ".pytest_cache" | ".mypy_cache" | ".ruff_cache" | ".gradle" | "pods" | "deriveddata"
+        | ".dart_tool" | ".terraform" | ".vercel" | ".netlify" | ".angular" | ".expo"
+        | ".docusaurus" | ".astro" | ".output" | ".wrangler" | ".serverless" | ".aws-sam"
+        | ".tox" | ".nox" | ".eggs" | ".ipynb_checkpoints" | ".hypothesis" | "htmlcov"
+        | ".nyc_output" | ".parcel-cache" | ".vite" | ".sass-cache" | ".pnpm-store" | ".build"
+        | ".swiftpm" | "xcuserdata" | "obj" | "bower_components" | "jspm_packages" | "tmp"
+        | "temp" | "cache" => (
+            "images/folder_icons/folder_excluded_dark.svg",
+            "images/folder_icons/folder_excluded_light.svg",
+        ),
+        "framework" | "frameworks" => (
+            "images/folder_icons/folder_framework_dark.svg",
+            "images/folder_icons/folder_framework_light.svg",
+        ),
+        "generated" | "gen" | "__generated__" => (
+            "images/folder_icons/folder_generated_dark.svg",
+            "images/folder_icons/folder_generated_light.svg",
+        ),
+        "git" | ".git" | ".gitlab" | ".gitee" | ".githooks" | ".husky" => (
+            "images/folder_icons/folder_git_dark.svg",
+            "images/folder_icons/folder_git_light.svg",
+        ),
+        ".github" | "github" => (
+            "images/folder_icons/folder_github_dark.svg",
+            "images/folder_icons/folder_github_light.svg",
+        ),
+        "helpers" | "helper" | "utils" | "util" | "common" | "shared" => (
+            "images/folder_icons/folder_helpers_dark.svg",
+            "images/folder_icons/folder_helpers_light.svg",
+        ),
+        ".idea" | ".vscode" | ".agents" | ".codex" | ".antigravitycli" | ".antigravity"
+        | ".claude" | ".gigacode" | ".codegraph" | ".omo" | ".opencode" | ".sisyphus" | ".trae"
+        | ".cursor" | ".windsurf" | ".zed" | ".workbuddy" | "workbuddy" | ".qoder" | "qoder"
+        | ".comate" | ".marscode" | ".codegeex" | ".iflycode" | ".fittencode" | ".lingma"
+        | ".joycoder" | ".codearts" => (
+            "images/folder_icons/folder_idea_dark.svg",
+            "images/folder_icons/folder_idea_light.svg",
+        ),
+        "ios" | "macos" | "darwin" => (
+            "images/folder_icons/folder_ios_dark.svg",
+            "images/folder_icons/folder_ios_light.svg",
+        ),
+        "lib" | "libs" | "include" | "inc" | "headers" | "deps" | "third_party" | "third-party"
+        | "external" => (
+            "images/folder_icons/folder_library_dark.svg",
+            "images/folder_icons/folder_library_light.svg",
+        ),
+        "logs" | "log" => (
+            "images/folder_icons/folder_log_dark.svg",
+            "images/folder_icons/folder_log_light.svg",
+        ),
+        ".mvn" => (
+            "images/folder_icons/folder_maven_dark.svg",
+            "images/folder_icons/folder_maven_light.svg",
+        ),
+        "migrations" | "migration" => (
+            "images/folder_icons/folder_migrations_dark.svg",
+            "images/folder_icons/folder_migrations_light.svg",
+        ),
+        "internal" | "port" | "ports" | "arch" | "bsp" | "hal" | "drivers" | "driver" | "board"
+        | "boards" | "platform" | "modules" | "extensions" | "plugins" => (
+            "images/folder_icons/folder_module_dark.svg",
+            "images/folder_icons/folder_module_light.svg",
+        ),
+        "pkg" | "packages" => (
+            "images/folder_icons/folder_package_dark.svg",
+            "images/folder_icons/folder_package_light.svg",
+        ),
+        "cmd" | "cli" => (
+            "images/folder_icons/folder_project_dark.svg",
+            "images/folder_icons/folder_project_light.svg",
+        ),
+        "assets" | "asset" | "res" | "images" | "img" | "icons" | "fonts" | "media" | "styles"
+        | "themes" => (
+            "images/folder_icons/folder_resources_dark.svg",
+            "images/folder_icons/folder_resources_light.svg",
+        ),
+        "resources" | "public" | "static" => (
+            "images/folder_icons/folder_resources_root_dark.svg",
+            "images/folder_icons/folder_resources_root_light.svg",
+        ),
+        "scripts" | "script" | "run" | ".run" | "bin" | "tools" | "tooling" => (
+            "images/folder_icons/folder_run_dark.svg",
+            "images/folder_icons/folder_run_light.svg",
+        ),
+        "server" => (
+            "images/folder_icons/folder_server_dark.svg",
+            "images/folder_icons/folder_server_light.svg",
+        ),
+        "config" | "configs" | "settings" | ".config" | "conf" | "configuration" | "ci" | ".ci"
+        | "nix" => (
+            "images/folder_icons/folder_settings_dark.svg",
+            "images/folder_icons/folder_settings_light.svg",
+        ),
+        "src" | "source" | "sources" | "crates" | "app" | "apps" | "core" | "kernel" => (
+            "images/folder_icons/folder_source_root_dark.svg",
+            "images/folder_icons/folder_source_root_light.svg",
+        ),
+        "templates" | "template" | "examples" | "example" | "samples" => (
+            "images/folder_icons/folder_templates_dark.svg",
+            "images/folder_icons/folder_templates_light.svg",
+        ),
+        "testdata" => (
+            "images/folder_icons/folder_test_dark.svg",
+            "images/folder_icons/folder_test_light.svg",
+        ),
+        "fixtures" | "__fixtures__" | "__mocks__" | "__snapshots__" | "mocks" => (
+            "images/folder_icons/folder_test_resources_root_dark.svg",
+            "images/folder_icons/folder_test_resources_root_light.svg",
+        ),
+        "tests" | "test" | "__tests__" | "spec" | "specs" | "e2e" | "integration" | "benches"
+        | "benchmarks" => (
+            "images/folder_icons/folder_test_root_dark.svg",
+            "images/folder_icons/folder_test_root_light.svg",
+        ),
+        "vendor" => (
+            "images/folder_icons/folder_vendor_dark.svg",
+            "images/folder_icons/folder_vendor_light.svg",
+        ),
+        "windows" => (
+            "images/folder_icons/folder_windows_dark.svg",
+            "images/folder_icons/folder_windows_light.svg",
+        ),
+        "web" | "www" | "wwwroot" | "public_html" | "htdocs" => (
+            "images/folder_icons/folder_www_dark.svg",
+            "images/folder_icons/folder_www_light.svg",
+        ),
+        _ => return None,
+    };
+
+    Some(SharedString::new_static(match appearance {
+        Appearance::Dark => dark_path,
+        Appearance::Light => light_path,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,7 +393,7 @@ mod tests {
             theme::init(theme::LoadThemes::JustBase, cx);
         });
 
-        let path = PathBuf::from("src");
+        let path = PathBuf::from("dir");
 
         cx.update(|cx| {
             let icon_only =
@@ -247,7 +431,7 @@ mod tests {
             theme::init(theme::LoadThemes::JustBase, cx);
         });
 
-        let path = PathBuf::from("src");
+        let path = PathBuf::from("dir");
 
         cx.update(|cx| {
             let collapsed =
@@ -271,12 +455,67 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_named_folder_icons_match_project_types_and_assets_exist(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            theme::init(theme::LoadThemes::JustBase, cx);
+        });
+
+        cx.update(|cx| {
+            let cases = [
+                ("src", "images/folder_icons/folder_source_root_dark.svg"),
+                ("SRC", "images/folder_icons/folder_source_root_dark.svg"),
+                ("include", "images/folder_icons/folder_library_dark.svg"),
+                ("docs", "images/folder_icons/folder_docs_dark.svg"),
+                ("Docs", "images/folder_icons/folder_docs_dark.svg"),
+                ("test", "images/folder_icons/folder_test_root_dark.svg"),
+                ("build", "images/folder_icons/folder_excluded_dark.svg"),
+                ("port", "images/folder_icons/folder_module_dark.svg"),
+                ("scripts", "images/folder_icons/folder_run_dark.svg"),
+                ("config", "images/folder_icons/folder_settings_dark.svg"),
+                ("assets", "images/folder_icons/folder_resources_dark.svg"),
+                (".github", "images/folder_icons/folder_github_dark.svg"),
+                ("template", "images/folder_icons/folder_templates_dark.svg"),
+            ];
+            let assets_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+            for (folder_name, expected_dark) in cases {
+                let resolved = FileIcons::get_folder_icon(false, Path::new(folder_name), cx);
+                assert_eq!(
+                    resolved.as_deref(),
+                    Some(expected_dark),
+                    "unexpected dark icon for folder `{folder_name}`"
+                );
+                assert!(
+                    assets_root.join(expected_dark).is_file(),
+                    "missing bundled dark folder icon: {expected_dark}"
+                );
+                let light = bundled_named_folder_icon(folder_name, Appearance::Light)
+                    .expect("expected light variant");
+                assert!(
+                    light.ends_with("_light.svg"),
+                    "expected light suffix for `{folder_name}`, got `{light}`"
+                );
+                assert!(
+                    assets_root.join(light.as_ref()).is_file(),
+                    "missing bundled light folder icon: {light}"
+                );
+            }
+
+            assert_eq!(
+                FileIcons::get_folder_icon(false, Path::new("custom_unmatched_dir"), cx),
+                Some("icons/file_icons/folder.svg".into())
+            );
+        });
+    }
+
+    #[gpui::test]
     fn test_folder_indicator_default_is_icon(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             theme::init(theme::LoadThemes::JustBase, cx);
         });
 
-        let path = PathBuf::from("src");
+        let path = PathBuf::from("dir");
 
         cx.update(|cx| {
             let default =

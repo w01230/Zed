@@ -228,12 +228,12 @@
             "font_weight": null
           },
           "comment": {
-            "color": "#f5f5f599",
+            "color": "#9d9d9dff",
             "font_style": "italic",
             "font_weight": null
           },
           "comment.doc": {
-            "color": "#f5f5f599",
+            "color": "#9d9d9dff",
             "font_style": "italic",
             "font_weight": null
           },
@@ -303,7 +303,7 @@
             "font_weight": null
           },
           "hint": {
-            "color": "#f5f5f599",
+            "color": "#9d9d9dff",
             "font_style": null,
             "font_weight": null
           },
@@ -353,7 +353,7 @@
             "font_weight": null
           },
           "predictive": {
-            "color": "#f5f5f55c",
+            "color": "#686868ff",
             "font_style": "italic",
             "font_weight": null
           },
@@ -373,12 +373,12 @@
             "font_weight": null
           },
           "punctuation": {
-            "color": "#f5f5f5bd",
+            "color": "#bcbcbcff",
             "font_style": null,
             "font_weight": null
           },
           "punctuation.bracket": {
-            "color": "#f5f5f5bd",
+            "color": "#bcbcbcff",
             "font_style": null,
             "font_weight": null
           },
@@ -388,12 +388,12 @@
             "font_weight": null
           },
           "punctuation.list_marker": {
-            "color": "#f5f5f5bd",
+            "color": "#bcbcbcff",
             "font_style": null,
             "font_weight": null
           },
           "punctuation.markup": {
-            "color": "#f5f5f5bd",
+            "color": "#bcbcbcff",
             "font_style": null,
             "font_weight": null
           },
@@ -418,7 +418,7 @@
             "font_weight": null
           },
           "string.escape": {
-            "color": "#f5f5f5bd",
+            "color": "#bcbcbcff",
             "font_style": null,
             "font_weight": null
           },
@@ -755,12 +755,12 @@
             "font_weight": null
           },
           "comment": {
-            "color": "#1c1c1c99",
+            "color": "#777777ff",
             "font_style": "italic",
             "font_weight": null
           },
           "comment.doc": {
-            "color": "#1c1c1c99",
+            "color": "#777777ff",
             "font_style": "italic",
             "font_weight": null
           },
@@ -830,7 +830,7 @@
             "font_weight": null
           },
           "hint": {
-            "color": "#1c1c1c99",
+            "color": "#777777ff",
             "font_style": null,
             "font_weight": null
           },
@@ -880,7 +880,7 @@
             "font_weight": null
           },
           "predictive": {
-            "color": "#1c1c1c5c",
+            "color": "#adadadff",
             "font_style": "italic",
             "font_weight": null
           },
@@ -900,12 +900,12 @@
             "font_weight": null
           },
           "punctuation": {
-            "color": "#1c1c1cbd",
+            "color": "#575757ff",
             "font_style": null,
             "font_weight": null
           },
           "punctuation.bracket": {
-            "color": "#1c1c1cbd",
+            "color": "#575757ff",
             "font_style": null,
             "font_weight": null
           },
@@ -915,12 +915,12 @@
             "font_weight": null
           },
           "punctuation.list_marker": {
-            "color": "#1c1c1cbd",
+            "color": "#575757ff",
             "font_style": null,
             "font_weight": null
           },
           "punctuation.markup": {
-            "color": "#1c1c1cbd",
+            "color": "#575757ff",
             "font_style": null,
             "font_weight": null
           },
@@ -945,7 +945,7 @@
             "font_weight": null
           },
           "string.escape": {
-            "color": "#1c1c1cbd",
+            "color": "#575757ff",
             "font_style": null,
             "font_weight": null
           },
