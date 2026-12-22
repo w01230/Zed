@@ -6881,6 +6881,11 @@ impl ProjectPanel {
                                 };
                                 this.child(
                                     Label::new(display_name)
+                                        .size(if is_root_dir {
+                                            LabelSize::Custom(rems_from_px(12.5_f32))
+                                        } else {
+                                            LabelSize::Default
+                                        })
                                         .single_line()
                                         .when(!settings.scrollbar.horizontal_scroll, |label| {
                                             label.truncate()
