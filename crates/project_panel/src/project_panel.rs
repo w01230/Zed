@@ -61,9 +61,8 @@ use svg_preview::svg_preview_view::SvgPreviewView;
 use theme_settings::ThemeSettings;
 use ui::{
     ContextMenu, DecoratedIcon, IconDecoration, IconDecorationKind, IndentGuideColors,
-    IndentGuideLayout, Indicator, KeyBinding, ListItem, ListItemSpacing, ProjectEmptyState,
-    ScrollAxes, ScrollableHandle, Scrollbars, StickyCandidate, Tooltip, WithScrollbar, prelude::*,
-    rems_from_px,
+    IndentGuideLayout, Indicator, ListItem, ListItemSpacing, ScrollAxes, ScrollableHandle,
+    Scrollbars, StickyCandidate, Tooltip, WithScrollbar, prelude::*, rems_from_px,
 };
 use util::{
     ResultExt, TryFutureExt,
@@ -73,7 +72,7 @@ use util::{
     rel_path::{RelPath, RelPathBuf},
 };
 use workspace::{
-    DraggedSelection, OpenInTerminal, OpenMode, OpenOptions, OpenVisible, PreviewTabsSettings,
+    DraggedSelection, OpenInTerminal, OpenOptions, OpenVisible, PreviewTabsSettings,
     SelectedEntry, SplitDirection, Workspace, WorkspaceSettings, copy_file_permalink,
     dock::{DockPosition, Panel, PanelEvent},
     focus_follows_mouse::FocusFollowsMouse as _,
@@ -7893,7 +7892,6 @@ impl Render for ProjectPanel {
         // considerable portion of collab hosts had the chance to upgrade to a
         // version that understands these messages.
         let is_collab = project.is_via_collab();
-        let is_local = project.is_local();
 
         if has_worktree {
             let item_count = self
@@ -8493,63 +8491,25 @@ impl Render for ProjectPanel {
                 }))
         } else {
             let focus_handle = self.focus_handle(cx);
-            let workspace = self.workspace.clone();
-            let workspace_clone = self.workspace.clone();
 
             v_flex()
                 .id("empty-project_panel-wrapper")
                 .size_full()
+                .px_4()
+                .gap(px(6.))
+                .items_center()
+                .justify_center()
+                .track_focus(&focus_handle)
                 .child(
-                    ProjectEmptyState::new(
-                        "Project Panel",
-                        focus_handle.clone(),
-                        KeyBinding::for_action_in(&workspace::Open::default(), &focus_handle, cx),
-                    )
-                    .on_open_project(move |_, window, cx| {
-                        telemetry::event!("Project Panel Add Project Clicked");
-                        workspace
-                            .update(cx, |_, cx| {
-                                window
-                                    .dispatch_action(workspace::Open::default().boxed_clone(), cx);
-                            })
-                            .log_err();
-                    })
-                    .on_clone_repo(move |_, window, cx| {
-                        telemetry::event!("Project Panel Clone Repo Clicked");
-                        workspace_clone
-                            .update(cx, |_, cx| {
-                                window.dispatch_action(git::Clone.boxed_clone(), cx);
-                            })
-                            .log_err();
-                    }),
+                    Icon::new(IconName::Folder)
+                        .size(IconSize::Medium)
+                        .color(Color::Placeholder),
                 )
-                .when(is_local, |div| {
-                    div.when(panel_settings.drag_and_drop, |div| {
-                        div.drag_over::<ExternalPaths>(|style, _, _, cx| {
-                            style.bg(cx.theme().colors().drop_target_background)
-                        })
-                        .on_drop(cx.listener(
-                            move |this, external_paths: &ExternalPaths, window, cx| {
-                                this.clear_drag_state(cx);
-                                if let Some(task) = this
-                                    .workspace
-                                    .update(cx, |workspace, cx| {
-                                        workspace.open_workspace_for_paths(
-                                            OpenMode::Activate,
-                                            external_paths.paths().to_owned(),
-                                            window,
-                                            cx,
-                                        )
-                                    })
-                                    .log_err()
-                                {
-                                    task.detach_and_log_err(cx);
-                                }
-                                cx.stop_propagation();
-                            },
-                        ))
-                    })
-                })
+                .child(
+                    Label::new("No open project")
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                )
         }
     }
 }

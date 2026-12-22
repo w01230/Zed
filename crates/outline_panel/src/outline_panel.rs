@@ -6611,8 +6611,15 @@ impl Panel for OutlinePanel {
         Box::new(ToggleFocus)
     }
 
-    fn starts_open(&self, _window: &Window, _: &App) -> bool {
-        self.active
+    fn starts_open(&self, _window: &Window, cx: &App) -> bool {
+        if !self.active {
+            return false;
+        }
+        self.project.read(cx).visible_worktrees(cx).any(|tree| {
+            tree.read(cx)
+                .root_entry()
+                .is_some_and(|entry| entry.is_dir())
+        })
     }
 
     fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -15956,6 +15963,20 @@ outline: } g_anon_var"
         outline_panel.update_in(cx, |panel, window, cx| {
             assert!(!panel.is_hovered);
             assert!(!panel.should_show_filter_footer(window, cx));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_outline_panel_does_not_start_open_without_project(cx: &mut TestAppContext) {
+        init_test(cx);
+        let empty_fs = FakeFs::new(cx.background_executor.clone());
+        let empty_project = Project::test(empty_fs, [], cx).await;
+        let (empty_window, empty_workspace) = add_outline_panel(&empty_project, cx).await;
+        let empty_cx = &mut VisualTestContext::from_window(empty_window.into(), cx);
+        let empty_outline_panel = outline_panel(&empty_workspace, empty_cx);
+        empty_outline_panel.update_in(empty_cx, |panel, window, cx| {
+            panel.active = true;
+            assert!(!panel.starts_open(window, cx));
         });
     }
 }

@@ -1662,6 +1662,20 @@ pub enum TopLeftTrafficLightOwner {
     FallbackTopBar,
 }
 
+fn sanitize_empty_workspace_dock(has_open_project: bool, mut dock_data: DockData) -> DockData {
+    if !has_open_project
+        && dock_data.visible
+        && matches!(
+            dock_data.active_panel.as_deref(),
+            None | Some("Project Panel") | Some("Outline Panel")
+        )
+    {
+        dock_data.visible = false;
+        dock_data.zoom = false;
+    }
+    dock_data
+}
+
 pub struct Workspace {
     weak_self: WeakEntity<Self>,
     workspace_actions: Vec<Box<dyn Fn(Div, &Workspace, &mut Window, &mut Context<Self>) -> Div>>,
@@ -1850,6 +1864,9 @@ impl Workspace {
 
                 &project::Event::WorktreeRemoved(_) => {
                     this.update_window_title(window, cx);
+                    if !this.has_open_project_directory(cx) {
+                        this.close_project_and_outline_docks(window, cx);
+                    }
                     this.serialize_workspace(window, cx);
                     this.update_history(cx);
                 }
@@ -2496,17 +2513,18 @@ impl Workspace {
                     window
                         .update(cx, |_, window, cx| {
                             workspace.update(cx, |workspace, cx| {
+                                let has_open_project = workspace.has_open_project_directory(cx);
                                 for (dock, serialized_dock) in [
                                     (&workspace.right_dock, &default_docks.right),
                                     (&workspace.left_dock, &default_docks.left),
                                     (&workspace.bottom_dock, &default_docks.bottom),
                                 ] {
+                                    let sanitized = sanitize_empty_workspace_dock(
+                                        has_open_project,
+                                        serialized_dock.clone(),
+                                    );
                                     dock.update(cx, |dock, cx| {
-                                        dock.restore_serialized_state(
-                                            serialized_dock.clone(),
-                                            window,
-                                            cx,
-                                        );
+                                        dock.restore_serialized_state(sanitized, window, cx);
                                     });
                                 }
                                 cx.notify();
@@ -2555,6 +2573,29 @@ impl Workspace {
 
     pub fn weak_handle(&self) -> WeakEntity<Self> {
         self.weak_self.clone()
+    }
+
+    pub fn has_open_project_directory(&self, cx: &App) -> bool {
+        self.project.read(cx).visible_worktrees(cx).any(|tree| {
+            tree.read(cx)
+                .root_entry()
+                .is_some_and(|entry| entry.is_dir())
+        })
+    }
+
+    fn close_project_and_outline_docks(&self, window: &mut Window, cx: &mut Context<Self>) {
+        for dock in [&self.left_dock, &self.right_dock] {
+            dock.update(cx, |dock, cx| {
+                let showing_project_or_outline = dock.is_open()
+                    && (dock.is_showing_stacked_project_outline()
+                        || dock.active_panel().is_some_and(|panel| {
+                            matches!(panel.panel_key(), "ProjectPanel" | "OutlinePanel")
+                        }));
+                if showing_project_or_outline {
+                    dock.set_open(false, window, cx);
+                }
+            });
+        }
     }
 
     pub fn left_dock(&self) -> &Entity<Dock> {
@@ -8546,6 +8587,7 @@ impl Workspace {
                     }
                 }
 
+                let has_open_project = workspace.has_open_project_directory(cx);
                 let docks = serialized_workspace.docks;
 
                 for (dock, serialized_dock) in [
@@ -8555,8 +8597,10 @@ impl Workspace {
                 ]
                 .iter_mut()
                 {
+                    let sanitized =
+                        sanitize_empty_workspace_dock(has_open_project, serialized_dock.clone());
                     dock.update(cx, |dock, cx| {
-                        dock.restore_serialized_state(serialized_dock.clone(), window, cx);
+                        dock.restore_serialized_state(sanitized, window, cx);
                     });
                 }
 
@@ -21877,5 +21921,44 @@ mod tests {
         fn set_zoomed(&mut self, zoomed: bool, _: &mut Window, _: &mut Context<Self>) {
             self.zoomed = zoomed;
         }
+    }
+
+    #[test]
+    fn test_sanitize_empty_workspace_dock_hides_project_and_outline() {
+        let project_dock = DockData {
+            visible: true,
+            active_panel: Some("Project Panel".to_string()),
+            zoom: true,
+        };
+        let sanitized = sanitize_empty_workspace_dock(false, project_dock.clone());
+        assert!(!sanitized.visible);
+        assert!(!sanitized.zoom);
+
+        let outline_dock = DockData {
+            visible: true,
+            active_panel: Some("Outline Panel".to_string()),
+            zoom: false,
+        };
+        let sanitized_outline = sanitize_empty_workspace_dock(false, outline_dock);
+        assert!(!sanitized_outline.visible);
+
+        let unnamed_dock = DockData {
+            visible: true,
+            active_panel: None,
+            zoom: false,
+        };
+        assert!(!sanitize_empty_workspace_dock(false, unnamed_dock).visible);
+
+        let agent_dock = DockData {
+            visible: true,
+            active_panel: Some("Agent Panel".to_string()),
+            zoom: false,
+        };
+        assert!(sanitize_empty_workspace_dock(false, agent_dock).visible);
+
+        // When a project directory is open, Project Panel visibility is preserved.
+        let preserved = sanitize_empty_workspace_dock(true, project_dock);
+        assert!(preserved.visible);
+        assert!(preserved.zoom);
     }
 }
