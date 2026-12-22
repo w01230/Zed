@@ -78,10 +78,10 @@ pub trait LabelCommon {
 pub struct LabelLike {
     pub(super) base: Div,
     size: LabelSize,
-    weight: Option<FontWeight>,
+    pub(super) weight: Option<FontWeight>,
     line_height_style: LineHeightStyle,
     pub(crate) color: Color,
-    strikethrough: bool,
+    pub(super) strikethrough: bool,
     italic: bool,
     children: SmallVec<[AnyElement; 2]>,
     alpha: Option<f32>,

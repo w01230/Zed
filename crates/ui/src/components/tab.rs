@@ -177,6 +177,7 @@ impl RenderOnce for Tab {
                         this.border_r_1().pl_px().border_b_1()
                     }
                 })
+                .text_color(text_color)
                 .when(!self.selected, |this| {
                     this.hover(move |style| style.bg(tab_hover_bg).text_color(hover_text_color))
                 })
@@ -189,7 +190,6 @@ impl RenderOnce for Tab {
                         .pl(px(10.))
                         .pr(px(8.))
                         .gap(px(6.))
-                        .text_color(text_color)
                         .children(leading_slot)
                         .children(self.children)
                         .children(trailing_slot),

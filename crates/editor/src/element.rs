@@ -1871,8 +1871,15 @@ impl EditorElement {
                     gutter_dimensions.width - gutter_dimensions.right_padding,
                     line_height * (display_row.as_f64() - scroll_position.y) as f32,
                 );
+                // On macOS, reserve the right edge of the gutter for the slim git diff strip
+                // so fold chevrons never overlap or block clicks on diff hunks.
+                let fold_area_width = if cfg!(target_os = "macos") {
+                    (gutter_dimensions.fold_area_width() - px(8.)).max(crease_toggle_size.width)
+                } else {
+                    gutter_dimensions.fold_area_width()
+                };
                 let centering_offset = point(
-                    (gutter_dimensions.fold_area_width() - crease_toggle_size.width) / 2.,
+                    (fold_area_width - crease_toggle_size.width) / 2.,
                     (line_height - crease_toggle_size.height) / 2.,
                 );
                 let origin = gutter_hitbox.origin + position + centering_offset;
@@ -5570,7 +5577,21 @@ impl EditorElement {
                         match status.kind {
                             DiffHunkStatusKind::Deleted if display_row_range.is_empty() => {
                                 if cfg!(target_os = "macos") {
-                                    (hunk_hitbox.bounds, color, Corners::all(px(1.25)), *status)
+                                    let marker_width = px(6.);
+                                    let marker_height = px(2.5);
+                                    let marker_x = (hunk_hitbox.bounds.right() - marker_width)
+                                        .max(hunk_hitbox.bounds.left());
+                                    let marker_y = hunk_hitbox.bounds.origin.y
+                                        + (hunk_hitbox.bounds.size.height - marker_height) / 2.;
+                                    (
+                                        Bounds::new(
+                                            point(marker_x, marker_y),
+                                            size(marker_width, marker_height),
+                                        ),
+                                        color,
+                                        Corners::all(px(1.25)),
+                                        *status,
+                                    )
                                 } else {
                                     (
                                         Bounds::new(
@@ -5715,19 +5736,19 @@ impl EditorElement {
                     let row = display_row_range.start;
 
                     if is_macos {
-                        let marker_width = px(6.);
-                        let marker_height = px(2.5);
+                        let hitbox_width = px(8.);
+                        let hitbox_height = (line_height * 0.5).max(px(10.));
                         let row_y: Pixels =
                             (row.as_f64() * ScrollPixelOffset::from(line_height) - scroll_top)
                                 .into();
-                        let marker_x = if gutter_bounds.size.width >= marker_width + px(2.) {
-                            gutter_bounds.size.width - marker_width - px(1.)
+                        let hitbox_x = if gutter_bounds.size.width >= hitbox_width + px(1.) {
+                            gutter_bounds.size.width - hitbox_width - px(1.)
                         } else {
                             px(0.)
                         };
                         let highlight_origin =
-                            gutter_bounds.origin + point(marker_x, row_y - marker_height / 2.);
-                        return Bounds::new(highlight_origin, size(marker_width, marker_height));
+                            gutter_bounds.origin + point(hitbox_x, row_y - hitbox_height / 2.);
+                        return Bounds::new(highlight_origin, size(hitbox_width, hitbox_height));
                     }
 
                     let offset = ScrollPixelOffset::from(line_height / 2.);

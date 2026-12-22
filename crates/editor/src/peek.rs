@@ -26,7 +26,7 @@ use workspace::{PreviewTabsSettings, Workspace};
 use crate::{
     Cancel, ClosePeek, CustomBlockId, Editor, EditorEvent, GotoDefinitionKind, HighlightKey,
     NextPeekResult, OpenPeekTarget, PeekDefinition, PeekReferences, PeekTypeDefinition,
-    PrevPeekResult, RowHighlightOptions, SelectMode, SelectionEffects,
+    PrevPeekResult, RowHighlightOptions, SelectionEffects,
     display_map::{BlockContext, BlockPlacement, BlockProperties, BlockStyle, RenderBlock},
     hover_links,
     scroll::Autoscroll,
@@ -66,7 +66,6 @@ pub(crate) struct PeekState {
     block_id: CustomBlockId,
     view: Entity<PeekView>,
     focus_handle: FocusHandle,
-    _task: Option<Task<()>>,
 }
 
 struct PeekTargetRowHighlight;
@@ -150,7 +149,9 @@ impl PeekView {
         let Some(target) = self.targets.get(index).cloned() else {
             return;
         };
+        let was_focused = self.focus_handle.contains_focused(window, cx);
         self.selected_index = index;
+        self.list_scroll_handle.scroll_to_item(index);
         let same_buffer = self
             .preview_editor
             .read(cx)
@@ -164,6 +165,10 @@ impl PeekView {
         } else {
             self.preview_editor =
                 build_preview_editor(&target, self.project.clone(), window, cx);
+            if was_focused {
+                let preview_focus_handle = self.preview_editor.focus_handle(cx);
+                window.focus(&preview_focus_handle, cx);
+            }
         }
         cx.notify();
     }
@@ -216,6 +221,7 @@ impl PeekView {
                 editor.dismiss_peek(window, cx);
                 if is_same_buffer {
                     editor.go_to_singleton_buffer_range(target_point.clone(), window, cx);
+                    window.focus(&editor.focus_handle, cx);
                 }
             });
 
@@ -622,8 +628,7 @@ fn focus_preview_target(
             window,
             cx,
             |selections| {
-                selections.clear_disjoint();
-                selections.set_pending_anchor_range(start..end, SelectMode::Character);
+                selections.select_anchor_ranges([start..start]);
             },
         );
     });
@@ -701,6 +706,7 @@ impl Editor {
     }
 
     pub fn dismiss_peek(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.peek_request_id = self.peek_request_id.wrapping_add(1);
         let Some(state) = self.active_peek.take() else {
             return false;
         };
@@ -815,6 +821,8 @@ impl Editor {
             return Task::ready(Ok(false));
         };
         let anchor = self.selections.newest_anchor().head();
+        self.peek_request_id = self.peek_request_id.wrapping_add(1);
+        let request_id = self.peek_request_id;
 
         cx.spawn_in(window, async move |editor, cx| {
             let locations = references_task.await?;
@@ -822,6 +830,9 @@ impl Editor {
                 return Ok(false);
             }
             editor.update_in(cx, |editor, window, cx| {
+                if editor.peek_request_id != request_id {
+                    return false;
+                }
                 let locations = dedup_locations(locations, cx);
                 editor.open_peek_locations(PeekKind::References, anchor, locations, window, cx)
             })
@@ -835,8 +846,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> Task<Result<bool>> {
         self.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
-            selections.clear_disjoint();
-            selections.set_pending_anchor_range(anchor..anchor, SelectMode::Character);
+            selections.select_anchor_ranges([anchor..anchor]);
         });
         self.peek_definition(&PeekDefinition, window, cx)
     }
@@ -848,8 +858,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> Task<Result<bool>> {
         self.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
-            selections.clear_disjoint();
-            selections.set_pending_anchor_range(anchor..anchor, SelectMode::Character);
+            selections.select_anchor_ranges([anchor..anchor]);
         });
         self.peek_references(&PeekReferences, window, cx)
     }
@@ -880,25 +889,35 @@ impl Editor {
             return Task::ready(Ok(false));
         };
         let project = self.project.clone();
+        self.peek_request_id = self.peek_request_id.wrapping_add(1);
+        let request_id = self.peek_request_id;
 
         cx.spawn_in(window, async move |editor, cx| {
             let definitions = definitions_task.await?.unwrap_or_default();
-            let filtered: Vec<Location> = cx.update(|_, cx| {
-                let mut locations: Vec<Location> = definitions
-                    .iter()
-                    .filter(|link| {
-                        hover_links::exclude_link_to_position(&buffer, &text_head, link, cx)
-                    })
-                    .map(|link| link.target.clone())
-                    .collect();
-                if locations.is_empty() && !definitions.is_empty() {
-                    locations = definitions.into_iter().map(|link| link.target).collect();
-                }
-                dedup_locations(locations, cx)
-            })?;
+            let (filtered, fallback_definitions): (Vec<Location>, Vec<Location>) =
+                cx.update(|_, cx| {
+                    let filtered = dedup_locations(
+                        definitions
+                            .iter()
+                            .filter(|link| {
+                                hover_links::exclude_link_to_position(&buffer, &text_head, link, cx)
+                            })
+                            .map(|link| link.target.clone())
+                            .collect(),
+                        cx,
+                    );
+                    let all = dedup_locations(
+                        definitions.into_iter().map(|link| link.target).collect(),
+                        cx,
+                    );
+                    (filtered, all)
+                })?;
 
             if !filtered.is_empty() {
                 return editor.update_in(cx, |editor, window, cx| {
+                    if editor.peek_request_id != request_id {
+                        return false;
+                    }
                     editor.open_peek_locations(peek_kind, anchor, filtered, window, cx)
                 });
             }
@@ -907,24 +926,40 @@ impl Editor {
             if goto_kind == GotoDefinitionKind::Symbol
                 && let Some(project) = project
             {
-                let references_task = editor.update(cx, |editor, cx| {
-                    editor.find_all_references_locations(&project, cx)
-                })?;
-                if let Some(references_task) = references_task {
-                    let locations = references_task.await?;
-                    if !locations.is_empty() {
-                        return editor.update_in(cx, |editor, window, cx| {
-                            let locations = dedup_locations(locations, cx);
-                            editor.open_peek_locations(
-                                PeekKind::References,
-                                anchor,
-                                locations,
-                                window,
-                                cx,
-                            )
-                        });
-                    }
+                let references_task =
+                    project.update(cx, |project, cx| project.references(&buffer, text_head, cx));
+                if let Some(locations) = references_task.await?
+                    && !locations.is_empty()
+                {
+                    return editor.update_in(cx, |editor, window, cx| {
+                        if editor.peek_request_id != request_id {
+                            return false;
+                        }
+                        let locations = dedup_locations(locations, cx);
+                        editor.open_peek_locations(
+                            PeekKind::References,
+                            anchor,
+                            locations,
+                            window,
+                            cx,
+                        )
+                    });
                 }
+            }
+
+            if !fallback_definitions.is_empty() {
+                return editor.update_in(cx, |editor, window, cx| {
+                    if editor.peek_request_id != request_id {
+                        return false;
+                    }
+                    editor.open_peek_locations(
+                        peek_kind,
+                        anchor,
+                        fallback_definitions,
+                        window,
+                        cx,
+                    )
+                });
             }
 
             Ok(false)
@@ -996,7 +1031,6 @@ impl Editor {
             block_id,
             view,
             focus_handle,
-            _task: None,
         });
         cx.emit(EditorEvent::FocusedIn);
         cx.notify();
@@ -1087,6 +1121,10 @@ mod tests {
             let state = editor.active_peek.as_ref().expect("active peek state");
             assert_eq!(state.view.read(cx).target_count(), 1);
             assert_eq!(state.view.read(cx).selected_index(), 0);
+            assert!(
+                !state.view.read(cx).preview_editor.read(cx).has_pending_selection(),
+                "focus_preview_target must not leave a dangling pending selection"
+            );
         });
 
         // Toggling expanded height and closing from inside PeekView must not re-entrantly borrow.

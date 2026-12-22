@@ -1576,6 +1576,7 @@ mod element {
                     if phase.bubble() {
                         let mut state = interaction.borrow_mut();
                         if state.dragged_handle.take().is_some() && cfg!(target_os = "macos") {
+                            state.hovered_handle = None;
                             window.refresh();
                         }
                     }

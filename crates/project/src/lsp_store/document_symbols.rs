@@ -349,18 +349,40 @@ fn merge_document_symbols<'a>(
         }
     }
 
-    subtrees.sort_by(|left, right| left[0].range.start.cmp(&right[0].range.start, snapshot));
+    subtrees.sort_by(|left, right| {
+        left[0]
+            .range
+            .start
+            .cmp(&right[0].range.start, snapshot)
+            .then_with(|| left[0].range.end.cmp(&right[0].range.end, snapshot))
+            .then_with(|| left[0].text.cmp(&right[0].text))
+    });
 
-    let mut seen = HashSet::default();
-    let mut merged = Vec::new();
+    let mut seen_roots: HashMap<&OutlineItem<Anchor>, usize> = HashMap::default();
+    let mut seen_items: HashSet<&OutlineItem<Anchor>> = HashSet::default();
+    let mut merged_subtrees: Vec<Vec<OutlineItem<Anchor>>> = Vec::new();
     for subtree in subtrees {
-        for item in subtree {
-            if seen.insert(item) {
-                merged.push(item.clone());
+        let root = &subtree[0];
+        if let Some(&existing_ix) = seen_roots.get(root) {
+            for item in &subtree[1..] {
+                if seen_items.insert(item) {
+                    merged_subtrees[existing_ix].push(item.clone());
+                }
+            }
+        } else {
+            let mut group = Vec::with_capacity(subtree.len());
+            for item in subtree {
+                if seen_items.insert(item) {
+                    group.push(item.clone());
+                }
+            }
+            if !group.is_empty() {
+                seen_roots.insert(root, merged_subtrees.len());
+                merged_subtrees.push(group);
             }
         }
     }
-    merged
+    merged_subtrees.into_iter().flatten().collect()
 }
 
 fn flatten_document_symbols(

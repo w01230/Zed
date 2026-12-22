@@ -115,6 +115,7 @@ impl AgentDiffPane {
                 cx.observe_in(&action_log, window, |this, _action_log, window, cx| {
                     this.update_excerpts(window, cx)
                 }),
+                cx.observe(&thread, |_, _, cx| cx.notify()),
                 cx.subscribe(&thread, |this, _thread, event, cx| {
                     this.handle_acp_thread_event(event, cx)
                 }),
@@ -238,6 +239,7 @@ impl AgentDiffPane {
                 editor.focus_handle(cx).focus(window, cx);
             });
         }
+        cx.notify();
     }
 
     fn handle_acp_thread_event(&mut self, event: &AcpThreadEvent, cx: &mut Context<Self>) {

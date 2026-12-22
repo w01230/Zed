@@ -161,6 +161,15 @@ fn resolve_counterpart_rel_path<'a>(
     best.map(|(_, _, path)| path.to_owned())
 }
 
+pub(crate) fn is_c_family_buffer(buffer: &Buffer) -> bool {
+    buffer
+        .language()
+        .is_some_and(|language| is_c_language(language))
+        || buffer
+            .file()
+            .is_some_and(|file| is_c_family_path(file.path()))
+}
+
 fn find_counterpart_in_project(
     project: &Entity<Project>,
     buffer: &Entity<Buffer>,
@@ -171,8 +180,51 @@ fn find_counterpart_in_project(
         .read(cx)
         .worktree_for_id(project_path.worktree_id, cx)?;
     let worktree_ref = worktree.read(cx);
+    let current_path = &project_path.path;
+    let extension = current_path.extension()?;
+    let target_extensions = counterpart_extensions(extension)?;
+    let stem = current_path.file_stem()?;
+
+    // 1. O(log N) exact sibling lookup in the same directory.
+    if let Some(parent) = current_path.parent() {
+        for target_ext in target_extensions {
+            let file_name = format!("{stem}.{target_ext}");
+            let sibling_str = if parent.is_empty() {
+                file_name
+            } else {
+                format!("{}/{file_name}", parent.as_unix_str())
+            };
+            if let Ok(sibling) = RelPath::from_unix_str(&sibling_str)
+                && worktree_ref
+                    .entry_for_path(sibling)
+                    .is_some_and(|entry| entry.is_file())
+            {
+                return Some(ProjectPath {
+                    worktree_id: project_path.worktree_id,
+                    path: sibling.into(),
+                });
+            }
+        }
+    }
+
+    // 2. O(log N) mirrored src/ <-> include/ lookup.
+    for target_ext in target_extensions {
+        for candidate in mirrored_directory_candidates(current_path, stem, target_ext) {
+            if worktree_ref
+                .entry_for_path(&candidate)
+                .is_some_and(|entry| entry.is_file())
+            {
+                return Some(ProjectPath {
+                    worktree_id: project_path.worktree_id,
+                    path: candidate.into(),
+                });
+            }
+        }
+    }
+
+    // 3. Fallback: scan worktree files for closest matching stem.
     let target_rel_path = resolve_counterpart_rel_path(
-        &project_path.path,
+        current_path,
         worktree_ref.files(false, 0).map(|entry| entry.path.as_ref()),
     )?;
     Some(ProjectPath {
@@ -200,15 +252,22 @@ pub fn switch_source_header(
     let active_buffer = lsp_target
         .as_ref()
         .map(|(_, _, _, buffer)| buffer.clone())
-        .or_else(|| editor.buffer().read(cx).as_singleton());
+        .or_else(|| {
+            let head = editor.selections.newest_anchor().head();
+            let multi_buffer = editor.buffer().read(cx);
+            let snapshot = multi_buffer.snapshot(cx);
+            snapshot
+                .anchor_to_buffer_anchor(head)
+                .and_then(|(buffer_anchor, _)| multi_buffer.buffer(buffer_anchor.buffer_id))
+                .or_else(|| multi_buffer.as_singleton())
+        });
 
     let Some(buffer) = active_buffer else {
         return;
     };
 
-    let fallback_path = find_counterpart_in_project(&project, &buffer, cx);
     let Some((_, _, server_to_query, lsp_buffer)) = lsp_target else {
-        if let Some(target_path) = fallback_path {
+        if let Some(target_path) = find_counterpart_in_project(&project, &buffer, cx) {
             workspace
                 .update(cx, |workspace, cx| {
                     workspace.open_path(target_path, None, true, window, cx)
@@ -243,7 +302,7 @@ pub fn switch_source_header(
             project
                 .update(cx, |project, cx| {
                     project.request_lsp(
-                        lsp_buffer,
+                        lsp_buffer.clone(),
                         project::LanguageServerToQuery::Other(server_to_query),
                         project::lsp_store::lsp_ext_command::SwitchSourceHeader {
                             server_id: server_to_query,
@@ -256,7 +315,10 @@ pub fn switch_source_header(
 
         let switch_source_header = match lsp_result {
             Ok(result) if !result.0.is_empty() => result,
-            _ => {
+            Ok(_) => {
+                let fallback_path = cx.update(|_, cx| {
+                    find_counterpart_in_project(&project, &lsp_buffer, cx)
+                })?;
                 if let Some(target_path) = fallback_path {
                     return workspace
                         .update_in(cx, |workspace, window, cx| {
@@ -266,6 +328,25 @@ pub fn switch_source_header(
                         .map(|_| ());
                 }
                 return Ok(());
+            }
+            Err(err) => {
+                let fallback_path = cx.update(|_, cx| {
+                    find_counterpart_in_project(&project, &lsp_buffer, cx)
+                })?;
+                if let Some(target_path) = fallback_path {
+                    log::warn!(
+                        "clangd switch source/header failed for \"{source_file}\" ({err:#}); using project fallback"
+                    );
+                    return workspace
+                        .update_in(cx, |workspace, window, cx| {
+                            workspace.open_path(target_path, None, true, window, cx)
+                        })?
+                        .await
+                        .map(|_| ());
+                }
+                return Err(err).with_context(|| {
+                    format!("Switch source/header request failed for \"{source_file}\"")
+                });
             }
         };
 
@@ -314,13 +395,7 @@ pub fn apply_related_actions(editor: &Entity<Editor>, window: &mut Window, cx: &
         .read(cx)
         .all_buffers()
         .into_iter()
-        .any(|buffer| {
-            let buffer = buffer.read(cx);
-            buffer.language().is_some_and(|language| is_c_language(language))
-                || buffer
-                    .file()
-                    .is_some_and(|file| is_c_family_path(file.path()))
-        });
+        .any(|buffer| is_c_family_buffer(buffer.read(cx)));
     if has_c_buffer {
         register_action(editor, window, switch_source_header);
     }

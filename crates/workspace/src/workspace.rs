@@ -1873,12 +1873,28 @@ impl Workspace {
 
                 &project::Event::WorktreeAdded(id) => {
                     this.update_window_title(window, cx);
-                    if this
-                        .project()
-                        .read(cx)
-                        .worktree_for_id(id, cx)
-                        .is_some_and(|wt| wt.read(cx).is_visible())
+                    if let Some(worktree) = this.project().read(cx).worktree_for_id(id, cx)
+                        && worktree.read(cx).is_visible()
                     {
+                        if worktree
+                            .read(cx)
+                            .root_entry()
+                            .is_some_and(|entry| entry.is_dir())
+                        {
+                            let visible_dir_worktrees = this
+                                .project()
+                                .read(cx)
+                                .visible_worktrees(cx)
+                                .filter(|tree| {
+                                    tree.read(cx)
+                                        .root_entry()
+                                        .is_some_and(|entry| entry.is_dir())
+                                })
+                                .count();
+                            if visible_dir_worktrees == 1 {
+                                this.open_project_dock_if_needed(window, cx);
+                            }
+                        }
                         this.serialize_workspace(window, cx);
                         this.update_history(cx);
                     }
@@ -2584,6 +2600,7 @@ impl Workspace {
     }
 
     fn close_project_and_outline_docks(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut focus_center = false;
         for dock in [&self.left_dock, &self.right_dock] {
             dock.update(cx, |dock, cx| {
                 let showing_project_or_outline = dock.is_open()
@@ -2592,7 +2609,34 @@ impl Workspace {
                             matches!(panel.panel_key(), "ProjectPanel" | "OutlinePanel")
                         }));
                 if showing_project_or_outline {
+                    if dock.focus_handle(cx).contains_focused(window, cx) {
+                        focus_center = true;
+                    }
                     dock.set_open(false, window, cx);
+                }
+            });
+        }
+        if focus_center {
+            self.active_pane
+                .update(cx, |pane, cx| window.focus(&pane.focus_handle(cx), cx));
+        }
+    }
+
+    fn open_project_dock_if_needed(&self, window: &mut Window, cx: &mut Context<Self>) {
+        for dock in [&self.left_dock, &self.right_dock] {
+            dock.update(cx, |dock, cx| {
+                if dock.is_open() {
+                    return;
+                }
+                let Some(project_ix) = dock.panel_index_for_key("ProjectPanel") else {
+                    return;
+                };
+                if dock
+                    .panel_at_index(project_ix)
+                    .is_some_and(|panel| panel.starts_open(window, cx))
+                {
+                    dock.activate_panel(project_ix, window, cx);
+                    dock.set_open(true, window, cx);
                 }
             });
         }
@@ -4997,9 +5041,10 @@ impl Workspace {
 
             if let Some(active_panel) = dock.active_panel() {
                 if was_visible {
-                    if active_panel
-                        .panel_focus_handle(cx)
-                        .contains_focused(window, cx)
+                    if dock.focus_handle(cx).contains_focused(window, cx)
+                        || active_panel
+                            .panel_focus_handle(cx)
+                            .contains_focused(window, cx)
                     {
                         focus_center = true;
                     }

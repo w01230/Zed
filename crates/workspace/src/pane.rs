@@ -4479,6 +4479,9 @@ fn default_render_tab_bar_buttons(
         Some(_) => (false, pane.items_len() > 1),
         None => (false, false),
     };
+    let pane_focus_handle = pane.focus_handle(cx);
+    let new_item_focus_handle = pane_focus_handle.clone();
+    let split_focus_handle = pane_focus_handle;
     // Ideally we would return a vec of elements here to pass directly to the [TabBar]'s
     // `end_slot`, but due to needing a view here that isn't possible.
     let right_children = h_flex()
@@ -4497,8 +4500,10 @@ fn default_render_tab_bar_buttons(
                 .anchor(Anchor::TopRight)
                 .with_handle(pane.new_item_context_menu_handle.clone())
                 .menu(move |window, cx| {
-                    Some(ContextMenu::build(window, cx, |menu, _, _| {
-                        menu.action("New File", NewFile.boxed_clone())
+                    let focus_handle = new_item_focus_handle.clone();
+                    Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                        menu.context(focus_handle)
+                            .action("New File", NewFile.boxed_clone())
                             .action("Open File", ToggleFileFinder::default().boxed_clone())
                             .separator()
                             .action("Search Project", DeploySearch::default().boxed_clone())
@@ -4523,7 +4528,9 @@ fn default_render_tab_bar_buttons(
                 .anchor(Anchor::TopRight)
                 .with_handle(pane.split_item_context_menu_handle.clone())
                 .menu(move |window, cx| {
-                    ContextMenu::build(window, cx, |menu, _, _| {
+                    let focus_handle = split_focus_handle.clone();
+                    ContextMenu::build(window, cx, move |menu, _, _| {
+                        let menu = menu.context(focus_handle);
                         let mode = SplitMode::MovePane;
                         if can_split_move {
                             menu.action("Split Right", SplitRight { mode }.boxed_clone())

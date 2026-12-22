@@ -1079,6 +1079,7 @@ pub struct Editor {
     pending_rename: Option<RenameState>,
     pending_inline_input: Option<InlineInputState>,
     active_peek: Option<peek::PeekState>,
+    peek_request_id: usize,
     searchable: bool,
     cursor_shape: CursorShape,
     /// Whether the cursor is offset one character to the left when something is
@@ -2471,6 +2472,7 @@ impl Editor {
             pending_rename: None,
             pending_inline_input: None,
             active_peek: None,
+            peek_request_id: 0,
             searchable: !is_minimap,
             cursor_shape: EditorSettings::get_global(cx)
                 .cursor_shape
@@ -12578,11 +12580,18 @@ impl EditorSnapshot {
             let shows_folds = is_singleton && gutter_settings.folds;
 
             let right_padding = if shows_folds && show_line_numbers {
-                ch_width * if is_macos { 2.75 } else { 4.0 }
+                let macos_scale = if show_git_gutter { 3.25 } else { 2.75 };
+                ch_width * if is_macos { macos_scale } else { 4.0 }
             } else if shows_folds || (!is_singleton && show_line_numbers) {
-                ch_width * if is_macos { 2.25 } else { 3.0 }
+                let macos_scale = if shows_folds && show_git_gutter {
+                    2.75
+                } else {
+                    2.25
+                };
+                ch_width * if is_macos { macos_scale } else { 3.0 }
             } else if show_line_numbers {
-                ch_width
+                let macos_scale = if show_git_gutter { 1.5 } else { 1.0 };
+                ch_width * if is_macos { macos_scale } else { 1.0 }
             } else {
                 px(0.)
             };

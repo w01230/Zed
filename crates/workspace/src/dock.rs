@@ -10,7 +10,7 @@ use db::kvp::KeyValueStore;
 use gpui::{
     Action, Anchor, AnyView, App, Axis, Context, DragMoveEvent, Empty, Entity, EntityId,
     EventEmitter, FocusHandle, Focusable, IntoElement, KeyContext, MouseButton, MouseDownEvent,
-    MouseUpEvent, ParentElement, Render, SharedString, StyleRefinement, Styled, Subscription,
+    MouseUpEvent, ParentElement, Render, SharedString, StyleRefinement, Styled, Subscription, Task,
     WeakEntity, Window, deferred, div, px,
 };
 use serde::{Deserialize, Serialize};
@@ -132,6 +132,7 @@ pub trait PanelHandle: Send + Sync {
     fn is_zoomed(&self, window: &Window, cx: &App) -> bool;
     fn set_zoomed(&self, zoomed: bool, window: &mut Window, cx: &mut App);
     fn set_active(&self, active: bool, window: &mut Window, cx: &mut App);
+    fn starts_open(&self, window: &Window, cx: &App) -> bool;
     fn remote_id(&self) -> Option<proto::PanelId>;
     fn pane(&self, cx: &App) -> Option<Entity<Pane>>;
     fn default_size(&self, window: &Window, cx: &App) -> Pixels;
@@ -207,6 +208,10 @@ where
 
     fn set_active(&self, active: bool, window: &mut Window, cx: &mut App) {
         self.update(cx, |this, cx| this.set_active(active, window, cx))
+    }
+
+    fn starts_open(&self, window: &Window, cx: &App) -> bool {
+        self.read(cx).starts_open(window, cx)
     }
 
     fn pane(&self, cx: &App) -> Option<Entity<Pane>> {
@@ -309,6 +314,7 @@ pub struct Dock {
     window_drag: ui::utils::WindowDragState,
     stacked_outline_height: Pixels,
     stacked_outline_collapsed: bool,
+    pending_stacked_outline_persist: Task<()>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -473,10 +479,14 @@ impl Dock {
                 .and_then(|json| serde_json::from_str::<StackedOutlineState>(&json).log_err());
             let (stacked_outline_height, stacked_outline_collapsed) = match persisted_stacked_state
             {
-                Some(state) => (
-                    px(state.height).max(MIN_STACKED_OUTLINE_HEIGHT),
-                    state.collapsed,
-                ),
+                Some(state) => {
+                    let height = if state.height.is_finite() {
+                        px(state.height).max(MIN_STACKED_OUTLINE_HEIGHT)
+                    } else {
+                        DEFAULT_STACKED_OUTLINE_HEIGHT
+                    };
+                    (height, state.collapsed)
+                }
                 None => (DEFAULT_STACKED_OUTLINE_HEIGHT, false),
             };
             Self {
@@ -495,6 +505,7 @@ impl Dock {
                 window_drag: Default::default(),
                 stacked_outline_height,
                 stacked_outline_collapsed,
+                pending_stacked_outline_persist: Task::ready(()),
             }
         });
 
@@ -588,6 +599,16 @@ impl Dock {
             .position(|entry| entry.panel.remote_id() == Some(panel_id))
     }
 
+    pub fn panel_index_for_key(&self, panel_key: &str) -> Option<usize> {
+        self.panel_entries
+            .iter()
+            .position(|entry| entry.panel.panel_key() == panel_key)
+    }
+
+    pub fn panel_at_index(&self, index: usize) -> Option<&Arc<dyn PanelHandle>> {
+        self.panel_entries.get(index).map(|entry| &entry.panel)
+    }
+
     pub fn panel_for_id(&self, panel_id: EntityId) -> Option<&Arc<dyn PanelHandle>> {
         self.panel_entries
             .iter()
@@ -670,12 +691,44 @@ impl Dock {
         }
     }
 
+    fn schedule_persist_stacked_outline_state(&mut self, cx: &mut Context<Self>) {
+        self.pending_stacked_outline_persist = cx.spawn(async move |dock, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(150))
+                .await;
+            dock.read_with(cx, |dock, cx| dock.persist_stacked_outline_state(cx))
+                .ok();
+        });
+    }
+
     pub fn toggle_stacked_outline_collapsed(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.stacked_outline_collapsed = !self.stacked_outline_collapsed;
+        if self.stacked_outline_collapsed
+            && let Some((project_ix, outline_ix)) = self.stacked_project_outline_indices()
+        {
+            let outline_had_focus = self.panel_entries.get(outline_ix).is_some_and(|entry| {
+                entry.panel.panel_focus_handle(cx).contains_focused(window, cx)
+            });
+            if self.active_panel_index == Some(outline_ix) {
+                self.active_panel_index = Some(project_ix);
+                let workspace = self.workspace.clone();
+                cx.defer_in(window, move |_, window, cx| {
+                    workspace
+                        .update(cx, |workspace, cx| workspace.serialize_workspace(window, cx))
+                        .ok();
+                });
+            }
+            if outline_had_focus
+                && let Some(project_entry) = self.panel_entries.get(project_ix)
+            {
+                let focus_handle = project_entry.panel.activation_focus_handle(cx);
+                window.focus(&focus_handle, cx);
+            }
+        }
         self.sync_stacked_panel_activation(window, cx);
         self.persist_stacked_outline_state(cx);
         cx.notify();
@@ -854,6 +907,14 @@ impl Dock {
                 window,
                 move |this, panel, event, window, cx| match event {
                     PanelEvent::ZoomIn => {
+                        if let Some(ix) = this
+                            .panel_entries
+                            .iter()
+                            .position(|entry| entry.panel.panel_id() == Entity::entity_id(panel))
+                            && this.active_panel_index != Some(ix)
+                        {
+                            this.activate_panel(ix, window, cx);
+                        }
                         this.set_panel_zoomed(&panel.to_any(), true, window, cx);
                         if !PanelHandle::panel_focus_handle(panel, cx).contains_focused(window, cx)
                         {
@@ -941,7 +1002,7 @@ impl Dock {
         self.replay_pending_serialized_state(window, cx);
 
         if panel.read(cx).starts_open(window, cx) {
-            self.activate_panel_internal(index, window, cx);
+            self.activate_panel_internal(index, false, window, cx);
             self.set_open_internal(true, window, cx);
         }
 
@@ -1004,7 +1065,7 @@ impl Dock {
             .filter(|_| serialized.visible)
             && let Some(idx) = self.panel_index_for_persistent_name(active_panel, cx)
         {
-            self.activate_panel_internal(idx, window, cx);
+            self.activate_panel_internal(idx, false, window, cx);
         }
         if serialized.zoom
             && let Some(panel) = self.active_panel()
@@ -1063,23 +1124,30 @@ impl Dock {
         if Some(panel_ix) != self.active_panel_index {
             self.restoration.discard_pending();
         }
-        self.activate_panel_internal(panel_ix, window, cx);
+        self.activate_panel_internal(panel_ix, true, window, cx);
     }
 
     fn activate_panel_internal(
         &mut self,
-        panel_ix: usize,
+        mut panel_ix: usize,
+        expand_stacked_outline: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let mut expanded_stacked_outline = false;
-        if let Some((_, outline_ix)) = self.stacked_project_outline_indices()
+        if let Some((project_ix, outline_ix)) = self.stacked_project_outline_indices()
             && panel_ix == outline_ix
             && self.stacked_outline_collapsed
         {
-            self.stacked_outline_collapsed = false;
-            self.persist_stacked_outline_state(cx);
-            expanded_stacked_outline = true;
+            if expand_stacked_outline {
+                self.stacked_outline_collapsed = false;
+                self.persist_stacked_outline_state(cx);
+                expanded_stacked_outline = true;
+            } else {
+                // During workspace restoration, preserve the collapsed Outline state and keep
+                // active_panel_index on the mounted Project Panel.
+                panel_ix = project_ix;
+            }
         }
 
         if Some(panel_ix) != self.active_panel_index {
@@ -1564,7 +1632,6 @@ impl Render for Dock {
             } else {
                 cx.theme().colors().border
             };
-            let is_window_inactive = cfg!(target_os = "macos") && !window.is_window_active();
 
             let stacked_panels = self
                 .is_showing_stacked_project_outline()
@@ -1624,7 +1691,6 @@ impl Render for Dock {
                                     .bg(cx.theme().colors().panel_background)
                                     .border_b_1()
                                     .border_color(border_color)
-                                    .when(is_window_inactive, |header| header.opacity(0.68))
                                     .when_some(
                                         self.traffic_light_accessory.clone(),
                                         |header, accessory| {
@@ -1730,6 +1796,7 @@ impl Render for Dock {
                                                             {
                                                                 dock.stacked_outline_height =
                                                                     next_height;
+                                                                dock.schedule_persist_stacked_outline_state(cx);
                                                                 cx.notify();
                                                             }
                                                         },
@@ -1737,6 +1804,8 @@ impl Render for Dock {
                                                 )
                                                 .on_drop::<DraggedStackedOutlineSash>(cx.listener(
                                                     |dock, _, _, cx| {
+                                                        dock.pending_stacked_outline_persist =
+                                                            Task::ready(());
                                                         dock.persist_stacked_outline_state(cx);
                                                     },
                                                 ))
@@ -1744,7 +1813,7 @@ impl Render for Dock {
                                                     div()
                                                         .id("dock-stacked-project-panel")
                                                         .flex_1()
-                                                        .min_h_0()
+                                                        .min_h(MIN_STACKED_PROJECT_HEIGHT)
                                                         .w_full()
                                                         .overflow_hidden()
                                                         .child(project_panel.to_any().cached(
@@ -1758,17 +1827,26 @@ impl Render for Dock {
                                                         div()
                                                             .id("dock-stacked-outline-panel")
                                                             .relative()
-                                                            .flex_none()
+                                                            .flex_initial()
+                                                            .min_h(MIN_STACKED_OUTLINE_HEIGHT)
                                                             .h(stacked_outline_height)
                                                             .w_full()
                                                             .border_t_1()
                                                             .border_color(border_color)
-                                                            .overflow_hidden()
-                                                            .child(outline_panel.to_any().cached(
-                                                                StyleRefinement::default()
-                                                                    .v_flex()
-                                                                    .size_full(),
-                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .size_full()
+                                                                    .overflow_hidden()
+                                                                    .child(
+                                                                        outline_panel
+                                                                            .to_any()
+                                                                            .cached(
+                                                                                StyleRefinement::default()
+                                                                                    .v_flex()
+                                                                                    .size_full(),
+                                                                            ),
+                                                                    ),
+                                                            )
                                                             .child(stacked_sash),
                                                     )
                                                 })

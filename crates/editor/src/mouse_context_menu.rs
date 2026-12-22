@@ -226,17 +226,16 @@ pub fn deploy_context_menu(
             cx,
         );
 
-        let is_c_or_cpp = editor
-            .buffer()
-            .read(cx)
-            .as_singleton()
-            .and_then(|buffer| buffer.read(cx).language())
-            .is_some_and(|language| {
-                matches!(
-                    language.name().as_ref(),
-                    "C" | "C++" | "Objective-C" | "Objective-C++"
-                )
-            });
+        let is_c_or_cpp = {
+            let head = editor.selections.newest_anchor().head();
+            let multi_buffer = editor.buffer().read(cx);
+            let snapshot = multi_buffer.snapshot(cx);
+            snapshot
+                .anchor_to_buffer_anchor(head)
+                .and_then(|(buffer_anchor, _)| multi_buffer.buffer(buffer_anchor.buffer_id))
+                .or_else(|| multi_buffer.as_singleton())
+                .is_some_and(|buffer| crate::clangd_ext::is_c_family_buffer(buffer.read(cx)))
+        };
 
         let is_markdown = editor
             .buffer()

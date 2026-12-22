@@ -231,6 +231,15 @@ impl RenderOnce for HighlightedLabel {
 
         let mut text_style = window.text_style();
         text_style.color = self.base.color.color(cx);
+        if let Some(weight) = self.base.weight {
+            text_style.font_weight = weight;
+        }
+        if self.base.strikethrough {
+            text_style.strikethrough = Some(gpui::StrikethroughStyle {
+                thickness: px(1.),
+                color: None,
+            });
+        }
 
         self.base
             .child(StyledText::new(self.label).with_default_highlights(&text_style, highlights))

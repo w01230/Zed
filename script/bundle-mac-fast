@@ -15,13 +15,19 @@ export CXXFLAGS="-stdlib=libc++"
 export ZED_BUNDLE="true"
 export ZED_RELEASE_CHANNEL="${ZED_RELEASE_CHANNEL:-stable}"
 
-# Ensure RustEmbed picks up any edits under assets/ and crates/grammars/src/
+# Ensure RustEmbed picks up any edits under assets/, crates/grammars/src/, and crates/agent/src/templates/
 # without forcing unnecessary full-workspace recompiles when unchanged.
-if [[ "${1:-}" == "--touch-assets" ]] || [[ -n "$(find assets -newer crates/assets/src/assets.rs -print -quit 2>/dev/null)" ]]; then
+if [[ "${1:-}" == "--touch-assets" ]] || [[ -n "$(find assets -path assets/settings -prune -o -path assets/keymaps -prune -o -type f -newer crates/assets/src/assets.rs -print -quit 2>/dev/null)" ]]; then
     touch crates/assets/src/assets.rs
+fi
+if [[ "${1:-}" == "--touch-assets" ]] || [[ -n "$(find assets/settings assets/keymaps -type f -newer crates/settings/src/settings.rs -print -quit 2>/dev/null)" ]]; then
+    touch crates/settings/src/settings.rs
 fi
 if [[ "${1:-}" == "--touch-assets" ]] || [[ -n "$(find crates/grammars/src ! -path crates/grammars/src/grammars.rs -newer crates/grammars/src/grammars.rs -print -quit 2>/dev/null)" ]]; then
     touch crates/grammars/src/grammars.rs
+fi
+if [[ "${1:-}" == "--touch-assets" ]] || [[ -n "$(find crates/agent/src/templates -type f -newer crates/agent/src/templates.rs -print -quit 2>/dev/null)" ]]; then
+    touch crates/agent/src/templates.rs
 fi
 
 echo "==> Building zed (profile: release-fast, runtime_shaders)..."
@@ -37,17 +43,27 @@ release_app_path="target/release/bundle/osx/Zed.app"
 
 mkdir -p "${bundle_dir}"
 
-if [[ ! -d "${app_path}" ]]; then
-    if [[ -d "${release_app_path}" ]]; then
-        echo "==> Bootstrapping bundle skeleton from ${release_app_path}..."
-        ditto "${release_app_path}" "${app_path}"
+if [[ ! -d "${app_path}" ]] || [[ ! -f "${app_path}/Contents/Info.plist" ]]; then
+    skeleton_path=""
+    if [[ -d "${release_app_path}" && -f "${release_app_path}/Contents/Info.plist" ]]; then
+        skeleton_path="${release_app_path}"
     else
-        echo "==> Building cli and creating bundle skeleton..."
-        cargo build --profile release-fast --package cli --bin cli
-        mkdir -p "${app_path}/Contents/MacOS" "${app_path}/Contents/Resources"
-        cp "target/release-fast/cli" "${app_path}/Contents/MacOS/cli"
-        strip -x "${app_path}/Contents/MacOS/cli"
-        cp crates/zed/resources/app-icon.icns "${app_path}/Contents/Resources/Zed.icns" 2>/dev/null || true
+        for candidate in target/*/release/dmg/Zed.app; do
+            if [[ -d "${candidate}" && -f "${candidate}/Contents/Info.plist" ]]; then
+                skeleton_path="${candidate}"
+                break
+            fi
+        done
+    fi
+
+    if [[ -n "${skeleton_path}" ]]; then
+        echo "==> Bootstrapping bundle skeleton from ${skeleton_path}..."
+        rm -rf "${app_path}"
+        ditto "${skeleton_path}" "${app_path}"
+    else
+        echo "ERROR: No existing Zed.app bundle skeleton (with Contents/Info.plist) found." >&2
+        echo "Run ./script/bundle-mac once to create the initial app bundle skeleton." >&2
+        exit 1
     fi
 fi
 

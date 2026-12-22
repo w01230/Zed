@@ -162,6 +162,7 @@ pub struct OutlinePanel {
     project: Entity<Project>,
     workspace: WeakEntity<Workspace>,
     active: bool,
+    restored_active: bool,
     pinned: bool,
     scroll_handle: UniformListScrollHandle,
     rendered_entries_len: usize,
@@ -1322,10 +1323,13 @@ impl OutlinePanel {
                 });
 
             let scroll_handle = UniformListScrollHandle::new();
+            let restored_active = serialized.and_then(|s| s.active).unwrap_or(false);
+            let active = restored_active && workspace.has_open_project_directory(cx);
 
             let mut outline_panel = Self {
                 mode: ItemsDisplayMode::Outline,
-                active: serialized.and_then(|s| s.active).unwrap_or(false),
+                active,
+                restored_active,
                 pinned: false,
                 workspace: workspace_handle,
                 project,
@@ -2624,11 +2628,6 @@ impl OutlinePanel {
                 if let PanelEntry::Outline(outline) = &entry {
                     let range = outline.range();
                     if let Some(snapshot) = outline_panel.buffer_snapshot_for_id(buffer_id, cx) {
-                        let outline_collapsed_before = outline_panel
-                            .collapsed_entries
-                            .iter()
-                            .filter(|entry| matches!(entry, CollapsedEntry::Outline(_)))
-                            .count();
                         outline_panel.collapsed_entries.retain(|entry| match entry {
                             CollapsedEntry::Excerpt(excerpt) => {
                                 excerpt.context.start.buffer_id != buffer_id
@@ -2643,14 +2642,6 @@ impl OutlinePanel {
                             }
                             _ => true,
                         });
-                        let outline_collapsed_after = outline_panel
-                            .collapsed_entries
-                            .iter()
-                            .filter(|entry| matches!(entry, CollapsedEntry::Outline(_)))
-                            .count();
-                        if outline_collapsed_after != outline_collapsed_before {
-                            outline_panel.user_modified_outline_expansion = true;
-                        }
                     }
                 }
                 let file_path = outline_panel
@@ -2682,9 +2673,11 @@ impl OutlinePanel {
                             .remove(&CollapsedEntry::Dir(path.worktree_id, Arc::from(ancestor)));
                     }
                 }
-                outline_panel.select_entry(entry, false, window, cx);
                 if outline_panel.collapsed_entries.len() != collapsed_count {
+                    outline_panel.selected_entry = SelectedEntry::Invalidated(Some(entry));
                     outline_panel.update_cached_entries(None, window, cx);
+                } else {
+                    outline_panel.select_entry(entry, false, window, cx);
                 }
             })?;
             anyhow::Ok(())
@@ -2761,6 +2754,7 @@ impl OutlinePanel {
         &self,
         outline: &Outline,
         depth: usize,
+        entry_index: Option<usize>,
         string_match: Option<&StringMatch>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2784,9 +2778,10 @@ impl OutlinePanel {
             })
             .copied()
             .unwrap_or(false);
-        let is_expanded = !self
-            .collapsed_entries
-            .contains(&CollapsedEntry::Outline(outline.range.clone()));
+        let is_expanded = self.query(cx).is_some()
+            || !self
+                .collapsed_entries
+                .contains(&CollapsedEntry::Outline(outline.range.clone()));
 
         if !cfg!(target_os = "macos") {
             let label_element = outline::render_item(
@@ -2822,8 +2817,12 @@ impl OutlinePanel {
         }
 
         let buffer_snapshot = self.buffer_snapshot_for_id(outline.range.start.buffer_id, cx);
-        let parent_kind =
-            self.parent_outline_kind_for_entry(outline, depth, buffer_snapshot.as_ref());
+        let parent_kind = self.parent_outline_kind_for_entry(
+            outline,
+            depth,
+            entry_index,
+            buffer_snapshot.as_ref(),
+        );
         let kind = effective_symbol_kind(outline, buffer_snapshot.as_ref(), parent_kind);
         let (symbol_icon_name, symbol_icon_color) = symbol_icon_and_color(kind, cx);
         let display = extract_symbol_display(outline, buffer_snapshot.as_ref());
@@ -5353,9 +5352,13 @@ impl OutlinePanel {
                             .push(StringMatchCandidate::new(id, &dir_names));
                     }
                 }
-                PanelEntry::Outline(OutlineEntry::Outline(outline_entry)) => state
-                    .match_candidates
-                    .push(StringMatchCandidate::new(id, &outline_entry.text)),
+                PanelEntry::Outline(OutlineEntry::Outline(outline_entry)) => {
+                    let candidate_text = anonymous_symbol_display_name(outline_entry)
+                        .map_or(outline_entry.text.as_ref(), |(name, _)| name);
+                    state
+                        .match_candidates
+                        .push(StringMatchCandidate::new(id, candidate_text));
+                }
                 PanelEntry::Outline(OutlineEntry::Excerpt(_)) => {}
                 PanelEntry::Search(new_search_entry) => {
                     if let Some(search_data) = new_search_entry.render_data.get() {
@@ -5597,9 +5600,10 @@ impl OutlinePanel {
                     .map(|outline| IndexedOutline {
                         outline,
                         ranked_range: rank(outline.range.start)..rank(outline.range.end),
-                        collapsed: self
-                            .collapsed_entries
-                            .contains(&CollapsedEntry::Outline(outline.range.clone())),
+                        collapsed: query.is_none()
+                            && self
+                                .collapsed_entries
+                                .contains(&CollapsedEntry::Outline(outline.range.clone())),
                     })
                     .collect::<Vec<_>>();
                 for excerpt in excerpts.iter_mut().filter(|excerpt| excerpt.expanded) {
@@ -5661,10 +5665,11 @@ impl OutlinePanel {
                             continue;
                         }
                         excerpt.visible.push(outline);
-                        collapsed_ancestor = self
-                            .collapsed_entries
-                            .contains(&CollapsedEntry::Outline(outline.range.clone()))
-                            .then_some(outline);
+                        collapsed_ancestor = (query.is_none()
+                            && self
+                                .collapsed_entries
+                                .contains(&CollapsedEntry::Outline(outline.range.clone())))
+                        .then_some(outline);
                     }
                 }
             }
@@ -5673,7 +5678,7 @@ impl OutlinePanel {
             state.clear();
             for mut excerpt in excerpts {
                 if self.sort_mode != OutlineSortMode::Position {
-                    sort_visible_outlines(&mut excerpt.visible, self.sort_mode);
+                    sort_visible_outlines(&mut excerpt.visible, self.sort_mode, snapshot);
                 }
                 for outline in excerpt.visible {
                     self.push_entry(
@@ -5697,7 +5702,7 @@ impl OutlinePanel {
                 );
                 let outline_base_depth = excerpt_depth + 1;
                 if self.sort_mode != OutlineSortMode::Position {
-                    sort_visible_outlines(&mut excerpt.visible, self.sort_mode);
+                    sort_visible_outlines(&mut excerpt.visible, self.sort_mode, snapshot);
                 }
                 for outline in excerpt.visible {
                     self.push_entry(
@@ -5711,25 +5716,57 @@ impl OutlinePanel {
             }
         } else {
             let outline_base_depth = parent_depth + 1;
-            let mut seen_outlines = HashSet::default();
+            let visible_keys: HashSet<(Range<Anchor>, usize)> = excerpts
+                .iter()
+                .flat_map(|excerpt| {
+                    excerpt
+                        .visible
+                        .iter()
+                        .map(|outline| (outline.range.clone(), outline.depth))
+                })
+                .collect();
+            let expanded_excerpt_ranges: Vec<&ExcerptRange<Anchor>> = excerpts
+                .iter()
+                .filter(|excerpt| excerpt.expanded)
+                .map(|excerpt| excerpt.excerpt)
+                .collect();
             let mut visible_outlines = Vec::new();
-            for excerpt in excerpts {
-                for outline in excerpt.visible {
-                    if seen_outlines.insert((outline.range.clone(), outline.depth)) {
-                        visible_outlines.push(outline);
-                    }
+            let mut intersecting_outlines = Vec::new();
+            for outline in buffer.iter_outlines() {
+                let intersects_expanded = expanded_excerpt_ranges.iter().any(|excerpt| {
+                    snapshot.is_none_or(|snapshot| {
+                        outline
+                            .range
+                            .start
+                            .cmp(&excerpt.context.end, snapshot)
+                            .is_le()
+                            && outline
+                                .range
+                                .end
+                                .cmp(&excerpt.context.start, snapshot)
+                                .is_ge()
+                    })
+                });
+                if intersects_expanded {
+                    intersecting_outlines.push(outline);
+                }
+                if visible_keys.contains(&(outline.range.clone(), outline.depth)) {
+                    visible_outlines.push(outline);
                 }
             }
             {
+                // Compute has_children across the union of excerpt-intersecting outlines before
+                // collapse filtering so collapsing a container never loses its chevron when a
+                // later excerpt overlaps only the parent.
                 let children = self.outline_children_cache.entry(buffer_id).or_default();
-                for [current, next] in visible_outlines.array_windows::<2>() {
+                for [current, next] in intersecting_outlines.array_windows::<2>() {
                     if next.depth > current.depth {
                         children.insert((current.range.clone(), current.depth), true);
                     }
                 }
             }
             if self.sort_mode != OutlineSortMode::Position {
-                sort_visible_outlines(&mut visible_outlines, self.sort_mode);
+                sort_visible_outlines(&mut visible_outlines, self.sort_mode, snapshot);
             }
             for outline in visible_outlines {
                 self.push_entry(
@@ -5938,17 +5975,29 @@ impl OutlinePanel {
         &self,
         outline: &Outline,
         depth: usize,
+        entry_index: Option<usize>,
         buffer_snapshot: Option<&BufferSnapshot>,
     ) -> Option<SymbolKind> {
         if outline.depth == 0 || depth == 0 {
             return None;
         }
-        let mut index = self.cached_entries.iter().position(|cached| {
-            matches!(
-                &cached.entry,
-                PanelEntry::Outline(OutlineEntry::Outline(other)) if other == outline
-            )
-        })?;
+        let mut index = entry_index
+            .filter(|&index| {
+                self.cached_entries.get(index).is_some_and(|cached| {
+                    matches!(
+                        &cached.entry,
+                        PanelEntry::Outline(OutlineEntry::Outline(other)) if other == outline
+                    )
+                })
+            })
+            .or_else(|| {
+                self.cached_entries.iter().position(|cached| {
+                    matches!(
+                        &cached.entry,
+                        PanelEntry::Outline(OutlineEntry::Outline(other)) if other == outline
+                    )
+                })
+            })?;
         while index > 0 {
             index -= 1;
             let cached = &self.cached_entries[index];
@@ -6046,6 +6095,7 @@ impl OutlinePanel {
     fn render_cached_entry(
         &mut self,
         cached_entry: &CachedEntry,
+        entry_index: Option<usize>,
         multi_buffer_snapshot: Option<&MultiBufferSnapshot>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -6071,6 +6121,7 @@ impl OutlinePanel {
             PanelEntry::Outline(OutlineEntry::Outline(entry)) => Some(self.render_outline(
                 entry,
                 cached_entry.depth,
+                entry_index,
                 cached_entry.string_match.as_ref(),
                 window,
                 cx,
@@ -6141,8 +6192,11 @@ impl OutlinePanel {
             let Some(cached_entry) = self.cached_entries.get(entry_index).cloned() else {
                 continue;
             };
-            if let Some(element) = self.render_cached_entry(&cached_entry, None, window, cx) {
+            if let Some(element) =
+                self.render_cached_entry(&cached_entry, Some(entry_index), None, window, cx)
+            {
                 let sticky_row = div()
+                    .id(("sticky-outline-row", ix))
                     .w_full()
                     .bg(panel_bg)
                     .when(ix == last_ix, |row| {
@@ -6293,14 +6347,17 @@ impl OutlinePanel {
                     items_len,
                     cx.processor(move |outline_panel, range: Range<usize>, window, cx| {
                         outline_panel.rendered_entries_len = range.end - range.start;
+                        let start_index = range.start;
                         let entries = outline_panel.cached_entries.get(range);
                         entries
                             .map(|entries| entries.to_vec())
                             .unwrap_or_default()
                             .into_iter()
-                            .filter_map(|cached_entry| {
+                            .enumerate()
+                            .filter_map(|(offset, cached_entry)| {
                                 outline_panel.render_cached_entry(
                                     &cached_entry,
+                                    Some(start_index + offset),
                                     multi_buffer_snapshot.as_ref(),
                                     window,
                                     cx,
@@ -6819,7 +6876,7 @@ impl Panel for OutlinePanel {
     }
 
     fn starts_open(&self, _window: &Window, cx: &App) -> bool {
-        if !self.active {
+        if !(self.active || self.restored_active) {
             return false;
         }
         self.project.read(cx).visible_worktrees(cx).any(|tree| {
@@ -6835,6 +6892,7 @@ impl Panel for OutlinePanel {
                 .update_in(cx, |outline_panel, window, cx| {
                     let old_active = outline_panel.active;
                     outline_panel.active = active;
+                    outline_panel.restored_active = active;
                     if !active {
                         outline_panel.is_hovered = false;
                     }
@@ -7613,43 +7671,30 @@ fn symbol_icon_and_color(kind: Option<SymbolKind>, cx: &App) -> (IconName, Hsla)
     }
 }
 
+fn anonymous_symbol_display_name(outline: &Outline) -> Option<(&'static str, &'static str)> {
+    if outline.kind.is_some() {
+        return None;
+    }
+    match outline.text.trim() {
+        "struct" => Some(("(anonymous struct)", "struct")),
+        "union" => Some(("(anonymous union)", "union")),
+        "enum" => Some(("(anonymous enum)", "enum")),
+        "class" => Some(("(anonymous class)", "class")),
+        _ => None,
+    }
+}
+
 fn extract_symbol_display(
     outline: &Outline,
     buffer_snapshot: Option<&BufferSnapshot>,
 ) -> SymbolDisplay {
     let text = outline.text.as_ref();
-    if outline.kind.is_none() {
-        match text.trim() {
-            "struct" => {
-                return SymbolDisplay {
-                    name: SharedString::from("(anonymous struct)"),
-                    name_offset_in_text: 0,
-                    detail: Some(SharedString::from("struct")),
-                };
-            }
-            "union" => {
-                return SymbolDisplay {
-                    name: SharedString::from("(anonymous union)"),
-                    name_offset_in_text: 0,
-                    detail: Some(SharedString::from("union")),
-                };
-            }
-            "enum" => {
-                return SymbolDisplay {
-                    name: SharedString::from("(anonymous enum)"),
-                    name_offset_in_text: 0,
-                    detail: Some(SharedString::from("enum")),
-                };
-            }
-            "class" => {
-                return SymbolDisplay {
-                    name: SharedString::from("(anonymous class)"),
-                    name_offset_in_text: 0,
-                    detail: Some(SharedString::from("class")),
-                };
-            }
-            _ => {}
-        }
+    if let Some((name, detail)) = anonymous_symbol_display_name(outline) {
+        return SymbolDisplay {
+            name: SharedString::from(name),
+            name_offset_in_text: 0,
+            detail: Some(SharedString::from(detail)),
+        };
     }
 
     let keep_full_text = text.trim_start().starts_with("impl ")
@@ -8011,7 +8056,11 @@ fn symbol_diagnostics(
     top_severity.map(|severity| (severity, count))
 }
 
-fn sort_visible_outlines<'a>(visible: &mut Vec<&'a Outline>, sort_mode: OutlineSortMode) {
+fn sort_visible_outlines<'a>(
+    visible: &mut Vec<&'a Outline>,
+    sort_mode: OutlineSortMode,
+    buffer_snapshot: Option<&BufferSnapshot>,
+) {
     if visible.len() <= 1 || sort_mode == OutlineSortMode::Position {
         return;
     }
@@ -8046,15 +8095,21 @@ fn sort_visible_outlines<'a>(visible: &mut Vec<&'a Outline>, sort_mode: OutlineS
         nodes
     }
 
-    fn sort_nodes(nodes: &mut [OutlineTreeNode<'_>], sort_mode: OutlineSortMode) {
+    fn sort_nodes(
+        nodes: &mut [OutlineTreeNode<'_>],
+        sort_mode: OutlineSortMode,
+        buffer_snapshot: Option<&BufferSnapshot>,
+        parent_kind: Option<SymbolKind>,
+    ) {
         for node in nodes.iter_mut() {
-            sort_nodes(&mut node.children, sort_mode);
+            let node_kind = effective_symbol_kind(node.outline, buffer_snapshot, parent_kind);
+            sort_nodes(&mut node.children, sort_mode, buffer_snapshot, node_kind);
         }
         nodes.sort_by(|left, right| {
-            let left_name = extract_symbol_display(left.outline, None)
+            let left_name = extract_symbol_display(left.outline, buffer_snapshot)
                 .name
                 .to_lowercase();
-            let right_name = extract_symbol_display(right.outline, None)
+            let right_name = extract_symbol_display(right.outline, buffer_snapshot)
                 .name
                 .to_lowercase();
             match sort_mode {
@@ -8063,10 +8118,16 @@ fn sort_visible_outlines<'a>(visible: &mut Vec<&'a Outline>, sort_mode: OutlineS
                     .cmp(&right_name)
                     .then_with(|| left.original_index.cmp(&right.original_index)),
                 OutlineSortMode::Kind => {
-                    let left_rank =
-                        symbol_kind_sort_rank(effective_symbol_kind(left.outline, None, None));
-                    let right_rank =
-                        symbol_kind_sort_rank(effective_symbol_kind(right.outline, None, None));
+                    let left_rank = symbol_kind_sort_rank(effective_symbol_kind(
+                        left.outline,
+                        buffer_snapshot,
+                        parent_kind,
+                    ));
+                    let right_rank = symbol_kind_sort_rank(effective_symbol_kind(
+                        right.outline,
+                        buffer_snapshot,
+                        parent_kind,
+                    ));
                     left_rank
                         .cmp(&right_rank)
                         .then_with(|| left_name.cmp(&right_name))
@@ -8085,7 +8146,7 @@ fn sort_visible_outlines<'a>(visible: &mut Vec<&'a Outline>, sort_mode: OutlineS
 
     let mut cursor = 0;
     let mut roots = build_nodes(visible, &mut cursor, 0);
-    sort_nodes(&mut roots, sort_mode);
+    sort_nodes(&mut roots, sort_mode, buffer_snapshot, None);
     visible.clear();
     flatten_nodes(roots, visible);
 }
@@ -15323,7 +15384,7 @@ test/
                         panel.render_folded_dirs(entry, 0, None, window, cx)
                     }
                     PanelEntry::Outline(OutlineEntry::Outline(entry)) => {
-                        panel.render_outline(entry, 0, None, window, cx)
+                        panel.render_outline(entry, 0, None, None, window, cx)
                     }
                     PanelEntry::Outline(OutlineEntry::Excerpt(entry)) => panel
                         .render_excerpt(entry, 0, window, cx)
@@ -16722,6 +16783,161 @@ test/
                     "hiding excerpt rows while an excerpt is selected should remap selection to the containing file, got {other:?}"
                 ),
             }
+        });
+    }
+
+    #[gpui::test]
+    async fn test_filter_finds_nested_symbols_when_default_collapsed(cx: &mut TestAppContext) {
+        init_test_with_defaults(cx);
+
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/test"),
+            json!({
+                "src": {
+                    "main.rs": indoc!("
+                        mod outer {
+                            pub struct Inner {
+                                secret_field: i32,
+                            }
+                        }
+                    "),
+                }
+            }),
+        )
+        .await;
+
+        let project = Project::test(fs.clone(), [path!("/test").as_ref()], cx).await;
+        project.read_with(cx, |project, _| project.languages().add(rust_lang()));
+        let (window, workspace) = add_outline_panel(&project, cx).await;
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        let outline_panel = outline_panel(&workspace, cx);
+        outline_panel.update_in(cx, |panel, window, cx| {
+            panel.set_active(true, window, cx);
+        });
+
+        let buffer = open_buffer(&project, path!("/test/src/main.rs"), cx).await;
+        workspace.update_in(cx, |workspace, window, cx| {
+            let editor = cx.new(|cx| Editor::for_buffer(buffer, Some(project.clone()), window, cx));
+            workspace.add_item_to_active_pane(Box::new(editor), None, true, window, cx);
+        });
+        wait_for_outline_tasks(&outline_panel, cx).await;
+
+        outline_panel.update_in(cx, |panel, window, cx| {
+            panel.filter_editor.update(cx, |editor, cx| {
+                editor.set_text("secret_field", window, cx);
+            });
+        });
+        cx.executor()
+            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.run_until_parked();
+
+        outline_panel.update(cx, |panel, cx| {
+            assert_eq!(
+                display_entries(
+                    &project,
+                    &snapshot(panel, cx),
+                    &panel.cached_entries,
+                    None,
+                    cx
+                ),
+                indoc!(
+                    "
+outline: mod outer
+  outline: pub struct Inner
+    outline: secret_field"
+                ),
+                "filtering should find nested symbols inside default-collapsed containers and retain their ancestors"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_multibuffer_collapse_retains_chevron_with_parent_only_trailing_excerpt(
+        cx: &mut TestAppContext,
+    ) {
+        init_test_with_defaults(cx);
+
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/test"),
+            json!({
+                "src": {
+                    "one.rs": indoc!("
+                        mod alpha {
+                            fn first_ref() {
+                                target();
+                            }
+
+                            // trailing comment inside mod alpha outside any fn
+                            const TAIL: usize = 1;
+                        }
+                    "),
+                }
+            }),
+        )
+        .await;
+
+        let project = Project::test(fs.clone(), [path!("/test").as_ref()], cx).await;
+        project.read_with(cx, |project, _| project.languages().add(rust_lang()));
+        let (window, workspace) = add_outline_panel(&project, cx).await;
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        let outline_panel = outline_panel(&workspace, cx);
+        outline_panel.update_in(cx, |panel, window, cx| {
+            panel.set_active(true, window, cx);
+        });
+
+        let buffer_one = open_buffer(&project, path!("/test/src/one.rs"), cx).await;
+        add_multi_buffer_editor(
+            &workspace,
+            &project,
+            &[(
+                &buffer_one,
+                vec![
+                    language::Point::new(1, 0)..language::Point::new(3, 5),
+                    language::Point::new(5, 0)..language::Point::new(5, 20),
+                ],
+            )],
+            cx,
+        );
+        wait_for_outline_tasks(&outline_panel, cx).await;
+
+        let alpha_entry = outline_panel.read_with(cx, |panel, _| {
+            panel
+                .cached_entries
+                .iter()
+                .find_map(|cached| match &cached.entry {
+                    PanelEntry::Outline(OutlineEntry::Outline(outline))
+                        if outline.text == "mod alpha" =>
+                    {
+                        Some(cached.entry.clone())
+                    }
+                    _ => None,
+                })
+                .expect("mod alpha entry")
+        });
+
+        outline_panel.update_in(cx, |panel, window, cx| {
+            panel.toggle_expanded(&alpha_entry, window, cx);
+        });
+        cx.executor()
+            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.run_until_parked();
+
+        outline_panel.read_with(cx, |panel, _| {
+            let PanelEntry::Outline(OutlineEntry::Outline(alpha)) = &alpha_entry else {
+                unreachable!();
+            };
+            let has_children = panel
+                .outline_children_cache
+                .get(&alpha.range.start.buffer_id)
+                .and_then(|map| map.get(&(alpha.range.clone(), alpha.depth)))
+                .copied()
+                .unwrap_or(false);
+            assert!(
+                has_children,
+                "collapsing mod alpha must retain its chevron even when a trailing excerpt only overlaps the parent"
+            );
         });
     }
 }

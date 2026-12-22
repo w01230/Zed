@@ -610,7 +610,13 @@ pub fn render_item<T, M: IntoIterator<Item = Range<usize>>>(
         .into_iter()
         .map(|range| (range, highlight_style));
 
-    let text_style = buffer_text_style(cx);
+    let mut text_style = buffer_text_style(cx);
+    if outline_item.deprecated {
+        text_style.strikethrough = Some(gpui::StrikethroughStyle {
+            thickness: px(1.),
+            color: None,
+        });
+    }
     let buffer_font_size = text_style.font_size;
     let highlights = gpui::combine_highlights(
         custom_highlights,

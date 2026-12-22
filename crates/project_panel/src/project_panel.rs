@@ -6191,7 +6191,7 @@ impl ProjectPanel {
         };
 
         let is_focused = self.contains_focus(window, cx);
-        let is_root = depth == 0;
+        let is_root = path.is_empty();
         let show_focused_border = !self.mouse_down && is_active && is_focused;
 
         let border_color = if show_focused_border {
@@ -6241,9 +6241,10 @@ impl ProjectPanel {
         };
         let is_macos = cfg!(target_os = "macos");
         let theme_colors = cx.theme().colors();
-        let macos_pill_bg = if is_highlighted && folded_directory_drag_target.is_none() {
-            Some(item_colors.drag_over)
-        } else if is_marked || is_active {
+        let macos_pill_bg =
+            if !is_sticky && is_highlighted && folded_directory_drag_target.is_none() {
+                Some(item_colors.drag_over)
+            } else if is_marked || is_active {
             Some(if is_focused {
                 theme_colors.ghost_element_active
             } else {
@@ -6838,22 +6839,26 @@ impl ProjectPanel {
                         .when_some(symlink_element, |this, el| this.child(el))
                 });
 
+                let macos_row_height = match settings.entry_spacing {
+                    ProjectPanelEntrySpacing::Comfortable => rems_from_px(28.5_f32),
+                    ProjectPanelEntrySpacing::Standard => rems_from_px(25.0_f32),
+                };
+
                 let label_container = if show_editor {
                     h_flex()
-                        .h(px(22.))
+                        .h(macos_row_height)
                         .flex_1()
                         .min_w_0()
                         .items_center()
                         .child(self.filename_editor.clone())
                 } else {
                     h_flex()
-                        .h(px(22.))
+                        .h(macos_row_height)
                         .flex_1()
-                        .min_w_0()
-                        .items_center()
                         .when(!settings.scrollbar.horizontal_scroll, |this| {
-                            this.overflow_hidden()
+                            this.min_w_0().overflow_hidden()
                         })
+                        .items_center()
                         .map(|this| match self.state.ancestors.get(&entry_id) {
                             Some(folded_ancestors) => {
                                 this.children(self.render_folder_elements(
@@ -6904,7 +6909,7 @@ impl ProjectPanel {
                 h_flex()
                     .id(id)
                     .w_full()
-                    .h(px(22.))
+                    .h(macos_row_height)
                     .pl(px(6.) + px(depth as f32 * settings.indent_size))
                     .pr(px(6.))
                     .gap(px(5.))
@@ -6935,11 +6940,10 @@ impl ProjectPanel {
                     .child(
                         h_flex()
                             .flex_1()
-                            .min_w_0()
                             .items_center()
                             .gap(px(5.))
                             .when(!settings.scrollbar.horizontal_scroll, |this| {
-                                this.overflow_hidden()
+                                this.min_w_0().overflow_hidden()
                             })
                             .child(leading)
                             .child(label_container),

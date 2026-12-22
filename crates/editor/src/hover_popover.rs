@@ -1,6 +1,6 @@
 use crate::{
     Anchor, AnchorRangeExt, DisplayPoint, DisplayRow, Editor, EditorSettings, EditorSnapshot,
-    GlobalDiagnosticRenderer, GoToDefinition, HighlightKey, Hover, SelectMode, SelectionEffects,
+    GlobalDiagnosticRenderer, GoToDefinition, HighlightKey, Hover, SelectionEffects,
     display_map::{ToDisplayPoint, is_invisible},
     editor_settings::EditorSettingsScrollbarProxy,
     hover_links::{InlayHighlight, RangeInEditor},
@@ -1571,10 +1571,10 @@ impl InfoPopover {
         let debugger_content_width = debugger_hover
             .as_ref()
             .and_then(|view| view.read(cx).content_width(window, cx));
-        let hover_symbol_anchor = match &self.symbol_range {
+        let hover_symbol_anchor = self.anchor.or_else(|| match &self.symbol_range {
             RangeInEditor::Text(range) => Some(range.start),
             RangeInEditor::Inlay(_) => None,
-        };
+        });
         let show_action_bar = show_quick_actions
             && !debugger_hover_only
             && parsed_content.is_some()
@@ -1783,11 +1783,9 @@ impl InfoPopover {
                                                         window,
                                                         cx,
                                                         |selections| {
-                                                            selections.clear_disjoint();
-                                                            selections.set_pending_anchor_range(
+                                                            selections.select_anchor_ranges([
                                                                 symbol_anchor..symbol_anchor,
-                                                                SelectMode::Character,
-                                                            );
+                                                            ]);
                                                         },
                                                     );
                                                     editor
