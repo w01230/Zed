@@ -6865,7 +6865,7 @@ impl ProjectPanel {
                                     kind.is_file(),
                                     is_active || is_marked,
                                     settings.drag_and_drop,
-                                    settings.bold_folder_labels || is_root,
+                                    settings.bold_folder_labels,
                                     item_colors.drag_over,
                                     folded_directory_drag_target,
                                     macos_label_color,
@@ -6881,19 +6881,13 @@ impl ProjectPanel {
                                 };
                                 this.child(
                                     Label::new(display_name)
-                                        .size(if is_root_dir {
-                                            LabelSize::Custom(rems_from_px(12.5_f32))
-                                        } else {
-                                            LabelSize::Default
-                                        })
                                         .single_line()
                                         .when(!settings.scrollbar.horizontal_scroll, |label| {
                                             label.truncate()
                                         })
                                         .color(macos_label_color)
                                         .when(
-                                            (settings.bold_folder_labels && kind.is_dir())
-                                                || is_root,
+                                            settings.bold_folder_labels && kind.is_dir(),
                                             |this| this.weight(FontWeight::SEMIBOLD),
                                         )
                                         .into_any_element(),
