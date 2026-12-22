@@ -1277,8 +1277,9 @@ pub struct OutlinePanelSettingsContent {
     /// The default depth to which outline entries are expanded on reveal.
     /// - Set to 0 to collapse all items that have children
     /// - Set to 1 or higher to collapse items at that depth or deeper
+    /// Does not affect multi-buffer views (such as Find All References).
     ///
-    /// Default: 100
+    /// Default: 0
     pub expand_outlines_with_depth: Option<usize>,
     /// Whether to hide symbols, excerpts and search matches in the outline panel
     /// when a multi-buffer view (e.g. a diff or search results) is active,
@@ -1287,6 +1288,11 @@ pub struct OutlinePanelSettingsContent {
     ///
     /// Default: false
     pub multi_buffer_hide_symbols: Option<bool>,
+    /// Whether to show excerpt line-number rows (e.g. "Lines 10-25") in the outline panel
+    /// when a multi-buffer view (e.g. Find All References) is active.
+    ///
+    /// Default: false
+    pub show_excerpt_line_numbers: Option<bool>,
 }
 
 #[derive(

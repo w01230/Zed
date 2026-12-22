@@ -105,6 +105,8 @@ actions!(
         SortByPosition,
         /// Toggles the pin status of the active editor.
         ToggleActiveEditorPin,
+        /// Toggles showing excerpt line-number rows in multi-buffer views.
+        ToggleExcerptLineNumbers,
         /// Toggles whether the outline panel automatically follows the editor cursor.
         ToggleFollowCursor,
         /// Toggles showing symbols, excerpts and search matches for multi-buffer views.
@@ -190,6 +192,7 @@ pub struct OutlinePanel {
     preserve_selection_on_buffer_fold_toggles: HashSet<BufferId>,
     pending_default_expansion_depth: Option<usize>,
     default_depth_applied_buffers: HashSet<BufferId>,
+    user_modified_outline_expansion: bool,
     outline_children_cache: HashMap<BufferId, OutlineChildren>,
     hide_symbols_override: Option<bool>,
     sort_mode: OutlineSortMode,
@@ -1210,6 +1213,8 @@ impl OutlinePanel {
                     } else if &outline_panel_settings != new_settings {
                         let old_expansion_depth = outline_panel_settings.expand_outlines_with_depth;
                         let old_hide_symbols = outline_panel_settings.multi_buffer_hide_symbols;
+                        let old_show_excerpt_line_numbers =
+                            outline_panel_settings.show_excerpt_line_numbers;
                         outline_panel_settings = *new_settings;
 
                         let mut update_cached_entries = false;
@@ -1219,7 +1224,16 @@ impl OutlinePanel {
                             outline_panel.remap_selection_for_hidden_symbols(window, cx);
                             update_cached_entries = true;
                         }
+                        if old_show_excerpt_line_numbers
+                            != outline_panel_settings.show_excerpt_line_numbers
+                        {
+                            if !outline_panel_settings.show_excerpt_line_numbers {
+                                outline_panel.remap_selection_for_hidden_excerpts(window, cx);
+                            }
+                            update_cached_entries = true;
+                        }
                         if old_expansion_depth != outline_panel_settings.expand_outlines_with_depth
+                            && outline_panel.is_singleton_active(cx)
                         {
                             let old_collapsed_entries = outline_panel.collapsed_entries.clone();
                             outline_panel
@@ -1227,6 +1241,7 @@ impl OutlinePanel {
                                 .retain(|entry| !matches!(entry, CollapsedEntry::Outline(..)));
 
                             let new_depth = outline_panel_settings.expand_outlines_with_depth;
+                            outline_panel.user_modified_outline_expansion = false;
                             outline_panel.pending_default_expansion_depth = Some(new_depth);
                             outline_panel.default_depth_applied_buffers = outline_panel
                                 .buffers
@@ -1332,6 +1347,7 @@ impl OutlinePanel {
                 preserve_selection_on_buffer_fold_toggles: HashSet::default(),
                 pending_default_expansion_depth: None,
                 default_depth_applied_buffers: HashSet::default(),
+                user_modified_outline_expansion: false,
                 fs_entries_update_task: Task::ready(()),
                 fs_entries_update_pending: false,
                 cached_entries_update_task: Task::ready(()),
@@ -1798,6 +1814,12 @@ impl OutlinePanel {
                             excerpt.contains(&outline.range.start, &buffer_snapshot)
                                 || excerpt.contains(&outline.range.end, &buffer_snapshot)
                         }
+                        PanelEntry::Fs(FsEntry::File(file)) => {
+                            file.buffer_id == outline.range.start.buffer_id
+                        }
+                        PanelEntry::Fs(FsEntry::ExternalFile(external_file)) => {
+                            external_file.buffer_id == outline.range.start.buffer_id
+                        }
                         _ => false,
                     })
                 }
@@ -1858,8 +1880,12 @@ impl OutlinePanel {
         cx: &mut Context<Self>,
     ) {
         self.select_entry(entry.clone(), true, window, cx);
+        let settings = OutlinePanelSettings::get_global(cx);
+        let follow_cursor = settings.auto_reveal_entries;
+        let show_excerpt_line_numbers = settings.show_excerpt_line_numbers;
+        let is_multi_buffer = self.multi_buffer_active(cx);
+
         if let PanelEntry::Outline(OutlineEntry::Outline(_)) = &entry {
-            let follow_cursor = OutlinePanelSettings::get_global(cx).auto_reveal_entries;
             let sort_mode = self.sort_mode;
             let context_menu = ContextMenu::build(window, cx, |menu, _, _| {
                 menu.context(self.focus_handle.clone())
@@ -1878,6 +1904,17 @@ impl OutlinePanel {
                             window.dispatch_action(Box::new(ToggleFollowCursor), cx);
                         },
                     )
+                    .when(is_multi_buffer, |menu| {
+                        menu.toggleable_entry(
+                            "Show Excerpt Line Numbers",
+                            show_excerpt_line_numbers,
+                            ui::IconPosition::Start,
+                            Some(Box::new(ToggleExcerptLineNumbers)),
+                            |window, cx| {
+                                window.dispatch_action(Box::new(ToggleExcerptLineNumbers), cx);
+                            },
+                        )
+                    })
                     .separator()
                     .toggleable_entry(
                         "Sort by Position",
@@ -1906,6 +1943,28 @@ impl OutlinePanel {
                             window.dispatch_action(Box::new(SortByKind), cx);
                         },
                     )
+            });
+            window.focus(&context_menu.focus_handle(cx), cx);
+            let subscription =
+                cx.subscribe(&context_menu, |outline_panel, _, _: &DismissEvent, cx| {
+                    outline_panel.context_menu.take();
+                    cx.notify();
+                });
+            self.context_menu = Some((context_menu, position, subscription));
+            cx.notify();
+            return;
+        }
+        if let PanelEntry::Outline(OutlineEntry::Excerpt(_)) = &entry {
+            let context_menu = ContextMenu::build(window, cx, |menu, _, _| {
+                menu.context(self.focus_handle.clone()).toggleable_entry(
+                    "Show Excerpt Line Numbers",
+                    show_excerpt_line_numbers,
+                    ui::IconPosition::Start,
+                    Some(Box::new(ToggleExcerptLineNumbers)),
+                    |window, cx| {
+                        window.dispatch_action(Box::new(ToggleExcerptLineNumbers), cx);
+                    },
+                )
             });
             window.focus(&context_menu.focus_handle(cx), cx);
             let subscription =
@@ -1952,6 +2011,17 @@ impl OutlinePanel {
                     "Copy Relative Path",
                     Box::new(zed_actions::workspace::CopyRelativePath),
                 )
+                .when(is_multi_buffer, |menu| {
+                    menu.separator().toggleable_entry(
+                        "Show Excerpt Line Numbers",
+                        show_excerpt_line_numbers,
+                        ui::IconPosition::Start,
+                        Some(Box::new(ToggleExcerptLineNumbers)),
+                        |window, cx| {
+                            window.dispatch_action(Box::new(ToggleExcerptLineNumbers), cx);
+                        },
+                    )
+                })
         });
         window.focus(&context_menu.focus_handle(cx), cx);
         let subscription = cx.subscribe(&context_menu, |outline_panel, _, _: &DismissEvent, cx| {
@@ -2050,6 +2120,9 @@ impl OutlinePanel {
         };
         let expanded = self.collapsed_entries.remove(&collapsed_entry);
         if expanded {
+            if matches!(selected_entry, PanelEntry::Outline(OutlineEntry::Outline(_))) {
+                self.user_modified_outline_expansion = true;
+            }
             active_editor.update(cx, |editor, cx| {
                 buffers_to_unfold.retain(|buffer_id| editor.is_buffer_folded(*buffer_id, cx));
             });
@@ -2143,6 +2216,9 @@ impl OutlinePanel {
         };
 
         if collapsed {
+            if matches!(selected_entry, PanelEntry::Outline(OutlineEntry::Outline(_))) {
+                self.user_modified_outline_expansion = true;
+            }
             active_editor.update(cx, |editor, cx| {
                 buffers_to_fold.retain(|buffer_id| !editor.is_buffer_folded(*buffer_id, cx));
             });
@@ -2167,6 +2243,7 @@ impl OutlinePanel {
         let Some(active_editor) = self.active_editor() else {
             return;
         };
+        self.user_modified_outline_expansion = true;
 
         let mut to_uncollapse: HashSet<CollapsedEntry> = HashSet::default();
         let mut buffers_to_unfold: HashSet<BufferId> = HashSet::default();
@@ -2252,6 +2329,7 @@ impl OutlinePanel {
         let Some(active_editor) = self.active_editor() else {
             return;
         };
+        self.user_modified_outline_expansion = true;
         let mut buffers_to_fold = HashSet::default();
         self.collapsed_entries
             .extend(self.cached_entries.iter().filter_map(
@@ -2365,6 +2443,7 @@ impl OutlinePanel {
                 }
             }
             PanelEntry::Outline(OutlineEntry::Outline(outline)) => {
+                self.user_modified_outline_expansion = true;
                 let collapsed_entry = CollapsedEntry::Outline(outline.range.clone());
                 if !self.collapsed_entries.remove(&collapsed_entry) {
                     self.collapsed_entries.insert(collapsed_entry);
@@ -2545,6 +2624,11 @@ impl OutlinePanel {
                 if let PanelEntry::Outline(outline) = &entry {
                     let range = outline.range();
                     if let Some(snapshot) = outline_panel.buffer_snapshot_for_id(buffer_id, cx) {
+                        let outline_collapsed_before = outline_panel
+                            .collapsed_entries
+                            .iter()
+                            .filter(|entry| matches!(entry, CollapsedEntry::Outline(_)))
+                            .count();
                         outline_panel.collapsed_entries.retain(|entry| match entry {
                             CollapsedEntry::Excerpt(excerpt) => {
                                 excerpt.context.start.buffer_id != buffer_id
@@ -2559,6 +2643,14 @@ impl OutlinePanel {
                             }
                             _ => true,
                         });
+                        let outline_collapsed_after = outline_panel
+                            .collapsed_entries
+                            .iter()
+                            .filter(|entry| matches!(entry, CollapsedEntry::Outline(_)))
+                            .count();
+                        if outline_collapsed_after != outline_collapsed_before {
+                            outline_panel.user_modified_outline_expansion = true;
+                        }
                     }
                 }
                 let file_path = outline_panel
@@ -3932,10 +4024,12 @@ impl OutlinePanel {
     ) {
         self.clear_previous(window, cx);
 
+        let is_singleton = new_active_editor.read(cx).buffer().read(cx).is_singleton();
         let default_expansion_depth =
             OutlinePanelSettings::get_global(cx).expand_outlines_with_depth;
-        // We'll apply the expansion depth after outlines are loaded
-        self.pending_default_expansion_depth = Some(default_expansion_depth);
+        // Apply default collapse depth only to single-file outlines; multi-buffer views
+        // (e.g. Find All References) stay expanded by default.
+        self.pending_default_expansion_depth = is_singleton.then_some(default_expansion_depth);
 
         let buffer_search_subscription = cx.subscribe_in(
             &new_active_editor,
@@ -3991,6 +4085,7 @@ impl OutlinePanel {
         self.mode = ItemsDisplayMode::Outline;
         self.pending_default_expansion_depth = None;
         self.default_depth_applied_buffers.clear();
+        self.user_modified_outline_expansion = false;
     }
 
     fn location_for_editor_selection(
@@ -4300,26 +4395,36 @@ impl OutlinePanel {
                         .update_in(cx, |outline_panel, window, cx| {
                             let pending_default_depth =
                                 outline_panel.pending_default_expansion_depth.filter(|_| {
-                                    outline_panel
-                                        .default_depth_applied_buffers
-                                        .insert(buffer_id)
+                                    !fetched_outlines.is_empty()
+                                        && outline_panel
+                                            .default_depth_applied_buffers
+                                            .insert(buffer_id)
                                 });
 
                             let mut entries_changed = false;
                             if let Some(buffer) = outline_panel.buffers.get_mut(&buffer_id) {
-                                entries_changed = pending_default_depth.is_some()
-                                    || match &buffer.outlines {
-                                        OutlineState::Outlines(outlines)
-                                        | OutlineState::Invalidated(outlines) => {
-                                            outlines != &fetched_outlines
-                                        }
-                                        OutlineState::NotFetched => true,
-                                    };
+                                let outlines_changed = match &buffer.outlines {
+                                    OutlineState::Outlines(outlines)
+                                    | OutlineState::Invalidated(outlines) => {
+                                        outlines != &fetched_outlines
+                                    }
+                                    OutlineState::NotFetched => true,
+                                };
                                 buffer.outlines = OutlineState::Outlines(fetched_outlines);
 
+                                let mut collapsed_changed = false;
                                 if let Some(default_depth) = pending_default_depth
                                     && let OutlineState::Outlines(outlines) = &buffer.outlines
                                 {
+                                    let old_collapsed_entries =
+                                        outline_panel.collapsed_entries.clone();
+                                    outline_panel.collapsed_entries.retain(|entry| {
+                                        !matches!(
+                                            entry,
+                                            CollapsedEntry::Outline(range)
+                                                if range.start.buffer_id == buffer_id
+                                        )
+                                    });
                                     let outlines_with_children = outlines
                                         .array_windows::<2>()
                                         .filter_map(|[current, next]| {
@@ -4344,7 +4449,10 @@ impl OutlinePanel {
                                                 CollapsedEntry::Outline(outline.range.clone()),
                                             );
                                         });
+                                    collapsed_changed =
+                                        old_collapsed_entries != outline_panel.collapsed_entries;
                                 }
+                                entries_changed = outlines_changed || collapsed_changed;
                             }
 
                             if entries_changed
@@ -4432,6 +4540,28 @@ impl OutlinePanel {
             .cloned();
         if let Some(file_entry) = file_entry {
             self.select_entry(PanelEntry::Fs(file_entry), false, window, cx);
+        }
+    }
+
+    fn remap_selection_for_hidden_excerpts(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(PanelEntry::Outline(OutlineEntry::Excerpt(excerpt))) = self.selected_entry()
+        else {
+            return;
+        };
+        let buffer_id = excerpt.context.start.buffer_id;
+        let file_entry = self
+            .fs_entries
+            .iter()
+            .find(|fs_entry| fs_entry.buffer_id() == Some(buffer_id))
+            .cloned();
+        if let Some(file_entry) = file_entry {
+            self.select_entry(PanelEntry::Fs(file_entry), false, window, cx);
+        } else {
+            self.selected_entry.invalidate();
         }
     }
 
@@ -5420,6 +5550,8 @@ impl OutlinePanel {
         let Some(buffer) = self.buffers.get(&buffer_id) else {
             return;
         };
+        let show_excerpt_rows =
+            !is_singleton && OutlinePanelSettings::get_global(cx).show_excerpt_line_numbers;
         let buffer_snapshot = self.buffer_snapshot_for_id(buffer_id, cx);
         let snapshot = buffer_snapshot.as_ref();
         let mut excerpts = buffer
@@ -5429,6 +5561,7 @@ impl OutlinePanel {
                 excerpt,
                 ranked_range: 0..0,
                 expanded: is_singleton
+                    || !show_excerpt_rows
                     || query.is_some()
                     || !self
                         .collapsed_entries
@@ -5536,25 +5669,69 @@ impl OutlinePanel {
                 }
             }
         }
-        for mut excerpt in excerpts {
-            let excerpt_depth = parent_depth + 1;
-            self.push_entry(
-                state,
-                track_matches,
-                PanelEntry::Outline(OutlineEntry::Excerpt(excerpt.excerpt.clone())),
-                excerpt_depth,
-                cx,
-            );
-            let outline_base_depth = if is_singleton {
-                state.clear();
-                0
-            } else {
-                excerpt_depth + 1
-            };
-            if self.sort_mode != OutlineSortMode::Position {
-                sort_visible_outlines(&mut excerpt.visible, self.sort_mode);
+        if is_singleton {
+            state.clear();
+            for mut excerpt in excerpts {
+                if self.sort_mode != OutlineSortMode::Position {
+                    sort_visible_outlines(&mut excerpt.visible, self.sort_mode);
+                }
+                for outline in excerpt.visible {
+                    self.push_entry(
+                        state,
+                        track_matches,
+                        PanelEntry::Outline(OutlineEntry::Outline(outline.clone())),
+                        outline.depth,
+                        cx,
+                    );
+                }
             }
-            for outline in excerpt.visible {
+        } else if show_excerpt_rows {
+            for mut excerpt in excerpts {
+                let excerpt_depth = parent_depth + 1;
+                self.push_entry(
+                    state,
+                    track_matches,
+                    PanelEntry::Outline(OutlineEntry::Excerpt(excerpt.excerpt.clone())),
+                    excerpt_depth,
+                    cx,
+                );
+                let outline_base_depth = excerpt_depth + 1;
+                if self.sort_mode != OutlineSortMode::Position {
+                    sort_visible_outlines(&mut excerpt.visible, self.sort_mode);
+                }
+                for outline in excerpt.visible {
+                    self.push_entry(
+                        state,
+                        track_matches,
+                        PanelEntry::Outline(OutlineEntry::Outline(outline.clone())),
+                        outline_base_depth + outline.depth,
+                        cx,
+                    );
+                }
+            }
+        } else {
+            let outline_base_depth = parent_depth + 1;
+            let mut seen_outlines = HashSet::default();
+            let mut visible_outlines = Vec::new();
+            for excerpt in excerpts {
+                for outline in excerpt.visible {
+                    if seen_outlines.insert((outline.range.clone(), outline.depth)) {
+                        visible_outlines.push(outline);
+                    }
+                }
+            }
+            {
+                let children = self.outline_children_cache.entry(buffer_id).or_default();
+                for [current, next] in visible_outlines.array_windows::<2>() {
+                    if next.depth > current.depth {
+                        children.insert((current.range.clone(), current.depth), true);
+                    }
+                }
+            }
+            if self.sort_mode != OutlineSortMode::Position {
+                sort_visible_outlines(&mut visible_outlines, self.sort_mode);
+            }
+            for outline in visible_outlines {
                 self.push_entry(
                     state,
                     track_matches,
@@ -5797,6 +5974,22 @@ impl OutlinePanel {
         };
         let display = extract_symbol_display(outline, None);
         cx.write_to_clipboard(ClipboardItem::new_string(display.name.to_string()));
+    }
+
+    fn toggle_excerpt_line_numbers(
+        &mut self,
+        _: &ToggleExcerptLineNumbers,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next = !OutlinePanelSettings::get_global(cx).show_excerpt_line_numbers;
+        update_settings_file(self.fs.clone(), cx, move |settings, _| {
+            settings
+                .outline_panel
+                .get_or_insert_default()
+                .show_excerpt_line_numbers = Some(next);
+        });
+        cx.notify();
     }
 
     fn toggle_follow_cursor(
@@ -6295,7 +6488,9 @@ impl OutlinePanel {
             });
 
             let colors = cx.theme().colors();
-            let follow_cursor = OutlinePanelSettings::get_global(cx).auto_reveal_entries;
+            let settings = OutlinePanelSettings::get_global(cx);
+            let follow_cursor = settings.auto_reveal_entries;
+            let show_excerpt_line_numbers = settings.show_excerpt_line_numbers;
             let sort_mode = self.sort_mode;
             let focus_handle = self.focus_handle.clone();
 
@@ -6314,6 +6509,18 @@ impl OutlinePanel {
                                 Some(Box::new(ToggleFollowCursor)),
                                 |window, cx| {
                                     window.dispatch_action(Box::new(ToggleFollowCursor), cx);
+                                },
+                            )
+                            .toggleable_entry(
+                                "Show Excerpt Line Numbers",
+                                show_excerpt_line_numbers,
+                                ui::IconPosition::Start,
+                                Some(Box::new(ToggleExcerptLineNumbers)),
+                                |window, cx| {
+                                    window.dispatch_action(
+                                        Box::new(ToggleExcerptLineNumbers),
+                                        cx,
+                                    );
                                 },
                             )
                             .separator()
@@ -6733,6 +6940,7 @@ impl Render for OutlinePanel {
             .on_action(cx.listener(Self::expand_all_entries))
             .on_action(cx.listener(Self::collapse_all_entries))
             .on_action(cx.listener(Self::copy_symbol_name))
+            .on_action(cx.listener(Self::toggle_excerpt_line_numbers))
             .on_action(cx.listener(Self::toggle_follow_cursor))
             .on_action(cx.listener(Self::sort_by_position))
             .on_action(cx.listener(Self::sort_by_name))
@@ -6940,6 +7148,16 @@ fn subscribe_for_editor_events(
                                                 },
                                             ) {
                                                 outlines.invalidate_outlines();
+                                                if outline_panel
+                                                    .pending_default_expansion_depth
+                                                    .is_some()
+                                                    && !outline_panel
+                                                        .user_modified_outline_expansion
+                                                {
+                                                    outline_panel
+                                                        .default_depth_applied_buffers
+                                                        .remove(buffer_id);
+                                                }
                                                 invalidated = true;
                                             }
                                         }
@@ -11968,7 +12186,7 @@ outline: struct OutlineEntryExcerpt
         display_string
     }
 
-    fn init_test(cx: &mut TestAppContext) {
+    fn init_test_with_defaults(cx: &mut TestAppContext) {
         cx.update(|cx| {
             let settings = SettingsStore::test(cx);
             cx.set_global(settings);
@@ -11983,6 +12201,19 @@ outline: struct OutlineEntryExcerpt
             SettingsStore::update_global(cx, |store, cx| {
                 store.update_user_settings(cx, |settings| {
                     settings.project.worktree.file_scan_depth = Some(0);
+                });
+            });
+        });
+    }
+
+    fn init_test(cx: &mut TestAppContext) {
+        init_test_with_defaults(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    let outline_panel = settings.outline_panel.get_or_insert_default();
+                    outline_panel.expand_outlines_with_depth = Some(100);
+                    outline_panel.show_excerpt_line_numbers = Some(true);
                 });
             });
         });
@@ -14731,9 +14962,8 @@ test/
                     .iter()
                     .filter(|entry| matches!(entry, CollapsedEntry::Outline(..)))
                     .count(),
-                1,
-                "a depth change arriving together with a hide-symbols change should still \
-                 collapse the only outline with children (struct Two)"
+                0,
+                "single-file default depth changes should not collapse multi-buffer outlines"
             );
         });
 
@@ -14760,10 +14990,10 @@ test/
     one.rs
         outline: pub fn one
     two.rs
-        outline: pub struct Two"
+        outline: pub struct Two
+          outline: field"
                 ),
-                "after re-showing symbols, the depth applied during the combined settings \
-                 change should keep struct Two collapsed, hiding its field"
+                "after re-showing symbols in a multi-buffer, outlines should stay expanded"
             );
         });
     }
@@ -14895,7 +15125,7 @@ test/
     }
 
     #[gpui::test]
-    async fn test_default_depth_applies_to_all_buffers(cx: &mut TestAppContext) {
+    async fn test_default_depth_does_not_collapse_multibuffer_by_default(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update(|cx| {
             SettingsStore::update_global(cx, |store, cx| {
@@ -14954,9 +15184,9 @@ test/
                     .iter()
                     .filter(|entry| matches!(entry, CollapsedEntry::Outline(..)))
                     .count(),
-                2,
-                "the default expansion depth should collapse parent outlines in every \
-                 buffer of the multi-buffer, not just the first fetched one"
+                0,
+                "multi-buffer views (such as Find All References) should remain expanded \
+                 by default even when expand_outlines_with_depth is 0"
             );
             assert_eq!(
                 display_entries(
@@ -14972,16 +15202,20 @@ test/
   src/
     one.rs
         outline: mod alpha
+          outline: fn a
     two.rs
-        outline: pub struct Two"
+        outline: pub struct Two
+          outline: field"
                 ),
-                "both files should render only their collapsed parent outlines"
+                "both multi-buffer files should render their child outlines expanded"
             );
         });
     }
 
     #[gpui::test]
-    async fn test_depth_change_while_symbols_hidden_applies_on_reveal(cx: &mut TestAppContext) {
+    async fn test_depth_change_while_symbols_hidden_keeps_multibuffer_expanded(
+        cx: &mut TestAppContext,
+    ) {
         init_test(cx);
         cx.update(|cx| {
             SettingsStore::update_global(cx, |store, cx| {
@@ -15064,11 +15298,12 @@ test/
   src/
     one.rs
         outline: mod alpha
+          outline: fn a
     two.rs
-        outline: pub struct Two"
+        outline: pub struct Two
+          outline: field"
                 ),
-                "a depth change while symbols were hidden should apply to outlines \
-                 fetched after the symbols are shown again"
+                "re-showing symbols in a multi-buffer should keep parent outlines expanded"
             );
         });
     }
@@ -15977,6 +16212,516 @@ outline: } g_anon_var"
         empty_outline_panel.update_in(empty_cx, |panel, window, cx| {
             panel.active = true;
             assert!(!panel.starts_open(window, cx));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_default_singleton_outline_collapses_all(cx: &mut TestAppContext) {
+        init_test_with_defaults(cx);
+        cx.read(|cx| {
+            let settings = OutlinePanelSettings::get_global(cx);
+            assert_eq!(settings.expand_outlines_with_depth, 0);
+            assert!(!settings.show_excerpt_line_numbers);
+        });
+
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/test"),
+            json!({
+                "src": {
+                    "main.rs": indoc!("
+                        mod outer {
+                            pub struct Outer {
+                                field: i32,
+                            }
+                        }
+
+                        fn leaf() {}
+                    "),
+                }
+            }),
+        )
+        .await;
+
+        let project = Project::test(fs.clone(), [path!("/test").as_ref()], cx).await;
+        project.read_with(cx, |project, _| project.languages().add(rust_lang()));
+        let (window, workspace) = add_outline_panel(&project, cx).await;
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        let outline_panel = outline_panel(&workspace, cx);
+        outline_panel.update_in(cx, |panel, window, cx| {
+            panel.set_active(true, window, cx);
+        });
+
+        let buffer = open_buffer(&project, path!("/test/src/main.rs"), cx).await;
+        workspace.update_in(cx, |workspace, window, cx| {
+            let editor = cx.new(|cx| Editor::for_buffer(buffer, Some(project.clone()), window, cx));
+            workspace.add_item_to_active_pane(Box::new(editor), None, true, window, cx);
+        });
+        wait_for_outline_tasks(&outline_panel, cx).await;
+
+        outline_panel.update(cx, |panel, cx| {
+            assert_eq!(
+                display_entries(
+                    &project,
+                    &snapshot(panel, cx),
+                    &panel.cached_entries,
+                    None,
+                    cx
+                ),
+                indoc!(
+                    "
+outline: mod outer
+outline: fn leaf"
+                ),
+                "single-file outline should collapse all parent items by default"
+            );
+        });
+
+        update_outline_panel_settings(cx, |settings| {
+            settings.expand_outlines_with_depth = Some(1);
+        });
+        cx.executor()
+            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.run_until_parked();
+
+        outline_panel.update(cx, |panel, cx| {
+            assert_eq!(
+                display_entries(
+                    &project,
+                    &snapshot(panel, cx),
+                    &panel.cached_entries,
+                    None,
+                    cx
+                ),
+                indoc!(
+                    "
+outline: mod outer
+  outline: pub struct Outer
+outline: fn leaf"
+                ),
+                "updating expand_outlines_with_depth on a single-file editor should update collapsed depth"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_default_singleton_outline_collapses_all_after_lsp_refresh(
+        cx: &mut TestAppContext,
+    ) {
+        init_test_with_defaults(cx);
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/root"),
+            json!({
+                "main.rs": indoc!("
+                    struct Reg {
+                        struct {
+                            int a;
+                        } nested;
+                    };
+                ")
+            }),
+        )
+        .await;
+
+        let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+        let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+        language_registry.add(rust_lang());
+
+        let mut fake_language_servers = language_registry.register_fake_lsp(
+            "Rust",
+            language::FakeLspAdapter {
+                capabilities: lsp::ServerCapabilities {
+                    document_symbol_provider: Some(lsp::OneOf::Left(true)),
+                    ..lsp::ServerCapabilities::default()
+                },
+                initializer: Some(Box::new(|fake_server| {
+                    fake_server
+                        .set_request_handler::<lsp::request::DocumentSymbolRequest, _, _>(
+                            |_, _| async move {
+                                Ok(Some(lsp::DocumentSymbolResponse::Nested(vec![
+                                    #[allow(deprecated)]
+                                    lsp::DocumentSymbol {
+                                        name: "Reg".to_string(),
+                                        detail: Some("struct".to_string()),
+                                        kind: lsp::SymbolKind::STRUCT,
+                                        tags: None,
+                                        deprecated: None,
+                                        range: lsp::Range::new(
+                                            lsp::Position::new(0, 0),
+                                            lsp::Position::new(4, 1),
+                                        ),
+                                        selection_range: lsp::Range::new(
+                                            lsp::Position::new(0, 7),
+                                            lsp::Position::new(0, 10),
+                                        ),
+                                        children: Some(vec![
+                                            #[allow(deprecated)]
+                                            lsp::DocumentSymbol {
+                                                name: "(anonymous struct)".to_string(),
+                                                detail: Some("struct".to_string()),
+                                                kind: lsp::SymbolKind::STRUCT,
+                                                tags: None,
+                                                deprecated: None,
+                                                range: lsp::Range::new(
+                                                    lsp::Position::new(1, 4),
+                                                    lsp::Position::new(3, 5),
+                                                ),
+                                                selection_range: lsp::Range::new(
+                                                    lsp::Position::new(1, 4),
+                                                    lsp::Position::new(1, 10),
+                                                ),
+                                                children: Some(vec![
+                                                    #[allow(deprecated)]
+                                                    lsp::DocumentSymbol {
+                                                        name: "a".to_string(),
+                                                        detail: Some("int".to_string()),
+                                                        kind: lsp::SymbolKind::FIELD,
+                                                        tags: None,
+                                                        deprecated: None,
+                                                        range: lsp::Range::new(
+                                                            lsp::Position::new(2, 8),
+                                                            lsp::Position::new(2, 13),
+                                                        ),
+                                                        selection_range: lsp::Range::new(
+                                                            lsp::Position::new(2, 12),
+                                                            lsp::Position::new(2, 13),
+                                                        ),
+                                                        children: None,
+                                                    },
+                                                ]),
+                                            },
+                                        ]),
+                                    },
+                                ])))
+                            },
+                        );
+                })),
+                ..Default::default()
+            },
+        );
+
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.all_languages.defaults.document_symbols =
+                        Some(settings::DocumentSymbols::On);
+                });
+            });
+        });
+
+        let (window, workspace) = add_outline_panel(&project, cx).await;
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        let outline_panel = outline_panel(&workspace, cx);
+        outline_panel.update_in(cx, |panel, window, cx| {
+            panel.set_active(true, window, cx);
+        });
+
+        let editor = workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_abs_path(
+                    PathBuf::from(path!("/root/main.rs")),
+                    OpenOptions {
+                        visible: Some(OpenVisible::All),
+                        ..Default::default()
+                    },
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .expect("open main.rs")
+            .downcast::<Editor>()
+            .expect("opened item should be an Editor");
+
+        let _fake_server = fake_language_servers.next().await.expect("fake lsp");
+        cx.executor()
+            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
+        cx.run_until_parked();
+        wait_for_outline_tasks(&outline_panel, cx).await;
+
+        let reg_entry = outline_panel.read_with(cx, |panel, _| {
+            let texts: Vec<&str> = panel
+                .cached_entries
+                .iter()
+                .filter_map(|cached| match &cached.entry {
+                    PanelEntry::Outline(OutlineEntry::Outline(outline)) => {
+                        Some(outline.text.as_ref())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                texts,
+                vec!["struct Reg"],
+                "LSP document symbols should stay collapsed all by default"
+            );
+            panel.cached_entries[0].entry.clone()
+        });
+
+        outline_panel.update_in(cx, |panel, window, cx| {
+            panel.toggle_expanded(&reg_entry, window, cx);
+        });
+        cx.executor()
+            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.run_until_parked();
+        wait_for_outline_tasks(&outline_panel, cx).await;
+
+        outline_panel.read_with(cx, |panel, _| {
+            let texts: Vec<&str> = panel
+                .cached_entries
+                .iter()
+                .filter_map(|cached| match &cached.entry {
+                    PanelEntry::Outline(OutlineEntry::Outline(outline)) => {
+                        Some(outline.text.as_ref())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                texts,
+                vec!["struct Reg", "(anonymous struct)"],
+                "expanding Reg should reveal the collapsed anonymous struct child"
+            );
+        });
+
+        editor.update(cx, |_, cx| {
+            cx.emit(EditorEvent::OutlineSymbolsChanged);
+        });
+        cx.executor()
+            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(200));
+        cx.run_until_parked();
+        wait_for_outline_tasks(&outline_panel, cx).await;
+
+        outline_panel.read_with(cx, |panel, _| {
+            let texts: Vec<&str> = panel
+                .cached_entries
+                .iter()
+                .filter_map(|cached| match &cached.entry {
+                    PanelEntry::Outline(OutlineEntry::Outline(outline)) => {
+                        Some(outline.text.as_ref())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                texts,
+                vec!["struct Reg", "(anonymous struct)"],
+                "subsequent LSP refreshes must not re-collapse symbols the user manually expanded"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_default_multibuffer_expanded_and_toggles_excerpt_line_numbers(
+        cx: &mut TestAppContext,
+    ) {
+        init_test_with_defaults(cx);
+
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/test"),
+            json!({
+                "src": {
+                    "one.rs": indoc!("
+                        mod alpha {
+                            fn first_ref() {
+                                target();
+                            }
+
+                            fn second_ref() {
+                                target();
+                            }
+                        }
+                    "),
+                    "two.rs": indoc!("
+                        pub struct Two {
+                            field: i32,
+                        }
+                    "),
+                }
+            }),
+        )
+        .await;
+
+        let project = Project::test(fs.clone(), [path!("/test").as_ref()], cx).await;
+        project.read_with(cx, |project, _| project.languages().add(rust_lang()));
+        let (window, workspace) = add_outline_panel(&project, cx).await;
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        let outline_panel = outline_panel(&workspace, cx);
+        outline_panel.update_in(cx, |panel, window, cx| {
+            panel.set_active(true, window, cx);
+        });
+
+        let buffer_one = open_buffer(&project, path!("/test/src/one.rs"), cx).await;
+        let buffer_two = open_buffer(&project, path!("/test/src/two.rs"), cx).await;
+        add_multi_buffer_editor(
+            &workspace,
+            &project,
+            &[
+                (
+                    &buffer_one,
+                    vec![
+                        language::Point::new(1, 0)..language::Point::new(3, 5),
+                        language::Point::new(5, 0)..language::Point::new(7, 5),
+                    ],
+                ),
+                (
+                    &buffer_two,
+                    vec![language::Point::new(0, 0)..language::Point::new(2, 1)],
+                ),
+            ],
+            cx,
+        );
+        wait_for_outline_tasks(&outline_panel, cx).await;
+
+        let alpha_entry = outline_panel.update(cx, |panel, cx| {
+            assert_eq!(
+                panel
+                    .collapsed_entries
+                    .iter()
+                    .filter(|entry| matches!(entry, CollapsedEntry::Outline(..)))
+                    .count(),
+                0,
+                "multi-buffer results (e.g. Find All References) should not collapse all by default"
+            );
+            assert!(
+                panel
+                    .cached_entries
+                    .iter()
+                    .all(|entry| !matches!(entry.entry, PanelEntry::Outline(OutlineEntry::Excerpt(_)))),
+                "excerpt line-number rows should be hidden by default"
+            );
+            assert_eq!(
+                display_entries(
+                    &project,
+                    &snapshot(panel, cx),
+                    &panel.cached_entries,
+                    None,
+                    cx
+                ),
+                indoc!(
+                    "
+test/
+  src/
+    one.rs
+      outline: mod alpha
+        outline: fn first_ref
+        outline: fn second_ref
+    two.rs
+      outline: pub struct Two
+        outline: field"
+                ),
+                "symbols should appear directly under files, expanded, and deduplicated across excerpts"
+            );
+            panel
+                .cached_entries
+                .iter()
+                .find_map(|cached| match &cached.entry {
+                    PanelEntry::Outline(OutlineEntry::Outline(outline))
+                        if outline.text == "mod alpha" =>
+                    {
+                        Some(cached.entry.clone())
+                    }
+                    _ => None,
+                })
+                .expect("mod alpha entry")
+        });
+
+        outline_panel.update_in(cx, |panel, window, cx| {
+            panel.select_entry(alpha_entry, true, window, cx);
+            panel.select_parent(&SelectParent, window, cx);
+            match panel.selected_entry() {
+                Some(PanelEntry::Fs(FsEntry::File(file))) => {
+                    assert_eq!(file.buffer_id, buffer_one.read(cx).remote_id());
+                }
+                other => panic!(
+                    "SelectParent on top-level multi-buffer symbol should select parent file when excerpts are hidden, got {other:?}"
+                ),
+            }
+        });
+
+        update_outline_panel_settings(cx, |settings| {
+            settings.show_excerpt_line_numbers = Some(true);
+        });
+        cx.executor()
+            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.run_until_parked();
+
+        let first_excerpt = outline_panel.update(cx, |panel, cx| {
+            let excerpt_labels: Vec<String> = panel
+                .cached_entries
+                .iter()
+                .filter_map(|cached| match &cached.entry {
+                    PanelEntry::Outline(OutlineEntry::Excerpt(excerpt)) => {
+                        panel.excerpt_label(excerpt, cx)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                excerpt_labels,
+                vec!["Lines 2-4", "Lines 6-8", "Lines 1-3"],
+                "enabling show_excerpt_line_numbers should restore excerpt line-number rows"
+            );
+            assert_eq!(
+                display_entries(
+                    &project,
+                    &snapshot(panel, cx),
+                    &panel.cached_entries,
+                    None,
+                    cx
+                ),
+                indoc!(
+                    "
+test/
+  src/
+    one.rs
+        outline: mod alpha
+          outline: fn first_ref
+        outline: mod alpha
+          outline: fn second_ref
+    two.rs
+        outline: pub struct Two
+          outline: field"
+                ),
+                "enabling show_excerpt_line_numbers should indent symbols under each excerpt row"
+            );
+            panel
+                .cached_entries
+                .iter()
+                .find(|cached| matches!(cached.entry, PanelEntry::Outline(OutlineEntry::Excerpt(_))))
+                .map(|cached| cached.entry.clone())
+                .expect("excerpt row")
+        });
+
+        outline_panel.update_in(cx, |panel, window, cx| {
+            panel.select_entry(first_excerpt, true, window, cx);
+        });
+
+        update_outline_panel_settings(cx, |settings| {
+            settings.show_excerpt_line_numbers = Some(false);
+        });
+        cx.executor()
+            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.run_until_parked();
+
+        outline_panel.update(cx, |panel, cx| {
+            assert!(
+                panel
+                    .cached_entries
+                    .iter()
+                    .all(|entry| !matches!(entry.entry, PanelEntry::Outline(OutlineEntry::Excerpt(_)))),
+                "disabling show_excerpt_line_numbers should hide excerpt rows again"
+            );
+            match panel.selected_entry() {
+                Some(PanelEntry::Fs(FsEntry::File(file))) => {
+                    assert_eq!(file.buffer_id, buffer_one.read(cx).remote_id());
+                }
+                other => panic!(
+                    "hiding excerpt rows while an excerpt is selected should remap selection to the containing file, got {other:?}"
+                ),
+            }
         });
     }
 }
